@@ -16,19 +16,24 @@ export const AuthProvider = ({ children }) => {
 
     const {
       data: { subscription },
-    } = supabase.auth.onAuthStateChange(async (_event, newSession) => {
+    } = supabase.auth.onAuthStateChange((_event, newSession) => {
       setSession(newSession);
       setAuthUser(newSession?.user || null);
       setIsAuthenticated(!!newSession?.user);
 
-      if (newSession?.user) {
-        await loadEmployee(newSession.user.id);
-      } else {
-        setEmployee(null);
-        setPermissions([]);
-      }
-
-      setIsLoadingAuth(false);
+      // Importante: sem await aqui dentro. O trabalho vai para fora do callback.
+      setTimeout(async () => {
+        try {
+          if (newSession?.user) {
+            await loadEmployee(newSession.user.id);
+          } else {
+            setEmployee(null);
+            setPermissions([]);
+          }
+        } finally {
+          setIsLoadingAuth(false);
+        }
+      }, 0);
     });
 
     return () => subscription.unsubscribe();
@@ -37,25 +42,30 @@ export const AuthProvider = ({ children }) => {
   const loadSession = async () => {
     setIsLoadingAuth(true);
 
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession();
 
-    setSession(session);
-    setAuthUser(session?.user || null);
-    setIsAuthenticated(!!session?.user);
+      setSession(session);
+      setAuthUser(session?.user || null);
+      setIsAuthenticated(!!session?.user);
 
-    if (session?.user) {
-      await loadEmployee(session.user.id);
-    } else {
-      setEmployee(null);
-      setPermissions([]);
+      if (session?.user) {
+        await loadEmployee(session.user.id);
+      } else {
+        setEmployee(null);
+        setPermissions([]);
+      }
+    } catch (error) {
+      console.error("Erro ao carregar sessão:", error);
+    } finally {
+      setIsLoadingAuth(false);
     }
-
-    setIsLoadingAuth(false);
   };
 
   const loadEmployee = async (authUserId) => {
+    console.log("loadEmployee: início");
     const { data: employeeData, error: employeeError } = await supabase
       .from("employees")
       .select(`
@@ -79,7 +89,7 @@ export const AuthProvider = ({ children }) => {
       setPermissions([]);
       return;
     }
-
+    console.log("loadEmployee: fim");
     setEmployee(employeeData);
 
     const permissionKeys =

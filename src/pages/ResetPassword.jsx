@@ -12,6 +12,12 @@ export default function ResetPassword() {
   const [showPassword, setShowPassword] = useState(false);
   const [isLoading, setIsLoading] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
+  const [linkError, setLinkError] = useState(() => {
+    const params = new URLSearchParams(window.location.hash.replace("#", ""));
+    const code = params.get("error_code");
+    if (code) console.warn("Erro no link:", code, params.get("error_description"));
+    return code || null;
+  });
 
   useEffect(() => {
     const waitForSession = async () => {
@@ -34,6 +40,7 @@ export default function ResetPassword() {
       }
 
       console.log("SESSION NOT FOUND");
+      setLinkError((prev) => prev || "no_session");
     };
 
     waitForSession();
@@ -83,11 +90,25 @@ export default function ResetPassword() {
   };
 
   if (!sessionReady) {
+    if (linkError) {
+      return (
+        <div className="min-h-screen flex items-center justify-center px-4">
+          <div className="max-w-md text-center space-y-4">
+            <h1 className="text-2xl font-bold">Link inválido</h1>
+            <p className="text-muted-foreground">
+              {linkError === "otp_expired"
+                ? "Este link expirou ou já foi utilizado. Peça um novo convite ao administrador."
+                : "Não foi possível validar o link. Peça um novo convite ao administrador."}
+            </p>
+            <Button onClick={() => navigate("/login")}>Ir para login</Button>
+          </div>
+        </div>
+      );
+    }
+
     return (
       <div className="min-h-screen flex items-center justify-center">
-        <p className="text-muted-foreground">
-          A validar ligação...
-        </p>
+        <p className="text-muted-foreground">A validar ligação...</p>
       </div>
     );
   }
