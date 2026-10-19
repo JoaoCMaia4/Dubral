@@ -171,7 +171,27 @@ export default function SurveyBuilder() {
         savedSurvey = createdSurvey;
       }
 
-      if (status === "active" && savedSurvey?.id) {
+      // Só envia o email já se o questionário já estiver ativo (sem data de
+      // início ou com data de início no passado). Se o início for no futuro,
+      // o envio é feito automaticamente pelo agendamento (cron) na hora certa.
+      const startsNow =
+        !payload.start_date || new Date(payload.start_date) <= new Date();
+      const alreadyNotified = !!savedSurvey?.notification_sent_at;
+
+      // Ativo, mas com início futuro: o email será enviado pelo agendamento
+      if (status === "active" && savedSurvey?.id && !startsNow) {
+        return {
+          savedSurvey,
+          emailStatus: "scheduled",
+        };
+      }
+
+      if (
+        status === "active" &&
+        savedSurvey?.id &&
+        startsNow &&
+        !alreadyNotified
+      ) {
         const { data: emailData, error: emailError } =
           await supabase.functions.invoke("send-survey-notification", {
             body: {
@@ -228,7 +248,11 @@ export default function SurveyBuilder() {
       queryClient.invalidateQueries({ queryKey: ["survey", id] });
 
       if (variables.status === "active") {
-        if (result?.emailStatus === "sent") {
+        if (result?.emailStatus === "scheduled") {
+          toast.success(
+            "Questionário publicado. O email será enviado automaticamente à hora de início."
+          );
+        } else if (result?.emailStatus === "sent") {
           toast.success(
             `Questionário publicado. Emails enviados: ${
               result.emailData?.sent || 0
