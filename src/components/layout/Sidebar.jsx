@@ -7,13 +7,12 @@ import {
   Shield,
   FileText,
   BookTemplate,
-  Settings,
   UserCircle,
   ChevronLeft,
   Building2,
   PlusCircle,
 } from "lucide-react";
-import { hasPermission } from "@/lib/permissions";
+import { useAuth } from "@/lib/AuthContext";
 
 const menuSections = [
   {
@@ -46,17 +45,16 @@ const menuSections = [
 ];
 
 export default function Sidebar({
-    user,
-    positions,
     collapsed,
     onToggle,
     onNavigate,
 }) {
   const location = useLocation();
+  const { hasPermission } = useAuth();
 
   const isVisible = (item) => {
     if (!item.permission) return true;
-    return hasPermission(user, positions, item.permission);
+    return hasPermission(item.permission);
   };
 
   return (

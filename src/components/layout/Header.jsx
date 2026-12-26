@@ -10,6 +10,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { Bell, UserCircle, LogOut, Menu } from "lucide-react";
+import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 
 export default function Header({
@@ -24,8 +25,10 @@ export default function Header({
   const unreadCount = notifications.filter((notification) => !notification.read).length;
 
   const handleLogout = async () => {
-    await logout();
-    navigate("/login", { replace: true });
+    try {
+      await logout();
+      navigate("/login", { replace: true });
+    } catch { toast.error("Não foi possível terminar a sessão. Tente novamente."); }
   };
 
   return (

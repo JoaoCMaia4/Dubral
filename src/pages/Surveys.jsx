@@ -1,3 +1,9 @@
+import { fetchOwnResponseStatuses } from "@/lib/manual-response";
+import { copySurveyDraft } from "@/lib/survey-builder";
+import { surveyListQuery } from "@/lib/survey-list";
+import { isSurveyOpen, isSurveyRecipient } from "@/lib/survey-targeting";
+import { canAnswerSurvey } from "@/lib/route-access";
+import { canManageSurvey as checkManageSurvey, canViewSurveyResults } from "@/lib/permissions";
 import React, { useState } from "react";
 import { useOutletContext, Link, useNavigate } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
@@ -77,7 +83,7 @@ const statusConfig = {
 };
 
 export default function Surveys() {
-  const { user, employee, hasPermission } = useOutletContext();
+  const { employee, permissions, hasPermission } = useOutletContext();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
 
@@ -86,76 +92,19 @@ export default function Surveys() {
   const [deleteTarget, setDeleteTarget] = useState(null);
   const isMobile = window.innerWidth < 768;
 
-  const canCreate =
-    hasPermission?.("total") ||
-    hasPermission?.("create_own_surveys") ||
-    hasPermission?.("create_all_surveys");
+  const canCreate = hasPermission("create_surveys");
+  const canViewAll = hasPermission("create_all_surveys") || hasPermission("view_responses");
+  const canSeeResults = (survey) => canViewSurveyResults(permissions, employee, survey);
+  const canManageSurvey = (survey) => checkManageSurvey(permissions, employee, survey);
 
-  const canViewAll =
-    hasPermission?.("total") ||
-    hasPermission?.("create_all_surveys") ||
-    hasPermission?.("view_all_results");
-
-  const canSeeResults = (survey) => {
-    if (hasPermission?.("total") || hasPermission?.("view_all_results")) {
-      return true;
-    }
-
-    if (
-      hasPermission?.("view_own_results") &&
-      survey.created_by_id === employee?.id
-    ) {
-      return true;
-    }
-
-    return false;
-  };
-
-  const canManageSurvey = (survey) => {
-    if (hasPermission?.("total") || hasPermission?.("create_all_surveys")) {
-      return true;
-    }
-
-    if (
-      hasPermission?.("create_own_surveys") &&
-      survey.created_by_id === employee?.id
-    ) {
-      return true;
-    }
-
-    return false;
-  };
-
-  const { data: surveys = [], isLoading } = useQuery({
-    queryKey: ["surveys"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("surveys")
-        .select("*")
-        .eq("is_template", false)
-        .order("created_at", { ascending: false })
-        .limit(200);
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: surveys = [], isLoading, isError: surveysError } = useQuery({
+    ...surveyListQuery(supabase),
   });
 
-  const { data: responses = [] } = useQuery({
+  const { data: responses = [], isPending: statusesPending, isError: statusesError } = useQuery({
     queryKey: ["myResponses", employee?.id],
-    queryFn: async () => {
-      if (!employee?.id) return [];
-
-      const { data, error } = await supabase
-        .from("survey_responses")
-        .select("*")
-        .eq("employee_id", employee.id);
-
-      if (error) throw error;
-      return data || [];
-    },
+    queryFn: () => fetchOwnResponseStatuses(supabase),
     enabled: !!employee?.id,
-    initialData: [],
   });
 
   const archiveMutation = useMutation({
@@ -199,15 +148,9 @@ export default function Surveys() {
 
   const duplicateMutation = useMutation({
     mutationFn: async (survey) => {
-      const { id, created_at, updated_at, response_count, ...rest } = survey;
-
-      const { error } = await supabase.from("surveys").insert({
-        ...rest,
-        title: `${rest.title} (cópia)`,
-        status: "draft",
-        response_count: 0,
-        created_by_id: employee?.id || null,
-      });
+      const { error } = await supabase.from("surveys").insert(copySurveyDraft(survey, {
+        title: `${survey.title} (cópia)`, employeeId: employee?.id,
+      }));
 
       if (error) throw error;
     },
@@ -221,24 +164,9 @@ export default function Surveys() {
     },
   });
 
-  const respondedIds = new Set(responses.map((response) => response.survey_id));
-
-  console.log("Respostas:", responses);
-  console.log("Respondidos:", respondedIds);
+  const respondedIds = new Set(responses.map((response) => String(response.survey_id)));
 
   const now = new Date();
-
-  const isWithinDateRange = (survey) => {
-    if (survey.start_date && new Date(survey.start_date) > now) {
-      return false;
-    }
-
-    if (survey.end_date && new Date(survey.end_date) < now) {
-      return false;
-    }
-
-    return true;
-  };
 
   const getEffectiveStatus = (survey) => {
     const isNotStarted =
@@ -262,51 +190,17 @@ export default function Surveys() {
 
   if (!canViewAll) {
     visibleSurveys = surveys.filter((survey) => {
+      // Own management/results grants remain valid even after archiving.
+      if (canManageSurvey(survey) || canSeeResults(survey)) return true;
+
       // Se estiver arquivado, só aparece para quem respondeu
       if (survey.status === "archived") {
-        return respondedIds.has(survey.id);
+        return respondedIds.has(String(survey.id));
       }
 
-      // Quem criou o questionário continua a vê-lo
-      if (survey.created_by_id === employee?.id && canCreate) {
-        return true;
-      }
+      if (respondedIds.has(String(survey.id))) return true;
 
-      const effectiveStatus = getEffectiveStatus(survey);
-      
-      if (respondedIds.has(survey.id)) {
-        return true;
-      }
-
-      if (effectiveStatus !== "active") return false;
-      if (!isWithinDateRange(survey)) return false;
-
-      if (survey.target_type === "all") return true;
-
-      if (
-        survey.target_type === "sector" &&
-        survey.target_sector_ids?.includes(user?.sector_id)
-      ) {
-        return true;
-      }
-
-      if (
-        survey.target_type === "position" &&
-        survey.target_position_ids?.some((positionId) =>
-          user?.position_ids?.includes(positionId)
-        )
-      ) {
-        return true;
-      }
-
-      if (
-        survey.target_type === "specific" &&
-        survey.target_user_ids?.includes(employee?.id)
-      ) {
-        return true;
-      }
-
-      return false;
+      return isSurveyOpen(survey, now.getTime()) && isSurveyRecipient(employee, survey);
     });
   }
 
@@ -321,9 +215,9 @@ export default function Surveys() {
     const matchTab =
       tab === "all" ||
       (tab === "pending" &&
-        effectiveStatus === "active" &&
-        !respondedIds.has(survey.id)) ||
-      (tab === "responded" && respondedIds.has(survey.id)) ||
+        canAnswerSurvey(permissions, employee, survey, now.getTime()) &&
+        !respondedIds.has(String(survey.id))) ||
+      (tab === "responded" && respondedIds.has(String(survey.id))) ||
       (tab === "mine" && survey.created_by_id === employee?.id) ||
       (tab === "archived" && survey.status === "archived") ||
       tab === effectiveStatus;
@@ -377,7 +271,9 @@ export default function Surveys() {
         </Tabs>
       </div>
 
-      {isLoading ? (
+      {surveysError || statusesError ? (
+        <p role="alert" className="text-destructive">Não foi possível consultar os questionários ou o estado das respostas. Atualize a página.</p>
+      ) : isLoading || statusesPending ? (
         <div className="text-center py-12">
           <Loader2 className="w-6 h-6 animate-spin mx-auto text-muted-foreground" />
         </div>
@@ -394,7 +290,8 @@ export default function Surveys() {
             const effectiveStatus = getEffectiveStatus(survey);
             const config = statusConfig[effectiveStatus] || statusConfig.draft;
             const StatusIcon = config.icon;
-            const hasResponded = respondedIds.has(survey.id);
+            const hasResponded = respondedIds.has(String(survey.id));
+            const manualResponded = responses.some(r => String(r.survey_id) === String(survey.id) && r.is_manual);
             const canManage = canManageSurvey(survey);
 
             return (
@@ -457,8 +354,7 @@ export default function Surveys() {
 
                     <div className="flex flex-wrap md:flex-nowrap gap-2 items-center">
                       {!hasResponded &&
-                        effectiveStatus === "active" &&
-                        isWithinDateRange(survey) && (
+                        canAnswerSurvey(permissions, employee, survey) && (
                           <Link to={`/surveys/${survey.id}/respond`}>
                             <Button size="sm">
                               Responder
@@ -466,17 +362,18 @@ export default function Surveys() {
                           </Link>
                       )}
 
-                      {hasResponded && (
+                      {manualResponded && <Badge variant="outline">Resposta em papel registada</Badge>}
+                      {hasResponded && !manualResponded && (
                           <Link to={`/surveys/${survey.id}/respond`}>
                             <Button
                               size="sm"
                               variant={
-                                effectiveStatus === "active" && isWithinDateRange(survey)
+                                canAnswerSurvey(permissions, employee, survey)
                                   ? "outline"
                                   : "secondary"
                               }
                             >
-                              {effectiveStatus === "active" && isWithinDateRange(survey)
+                              {canAnswerSurvey(permissions, employee, survey)
                                 ? "Editar Resposta"
                                 : "Ver Resposta"}
                             </Button>

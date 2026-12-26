@@ -1,3 +1,7 @@
+import { countQuery } from "@/lib/data-queries";
+import { fetchOwnResponseStatuses } from "@/lib/manual-response";
+import { surveyListQuery } from "@/lib/survey-list";
+import { isSurveyOpen, isSurveyRecipient } from "@/lib/survey-targeting";
 import React from "react";
 import { useOutletContext, Link } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
@@ -23,97 +27,29 @@ export default function Dashboard() {
   const canManageEmployees =
     hasPermission?.("total") || hasPermission?.("manage_employees");
 
-  const { data: surveys = [] } = useQuery({
-    queryKey: ["surveys"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("surveys")
-        .select("*")
-        .eq("is_template", false)
-        .order("created_at", { ascending: false })
-        .limit(50);
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: surveys = [], isPending: surveysPending, isError: surveysError } = useQuery({
+    ...surveyListQuery(supabase),
   });
 
-  const { data: responses = [] } = useQuery({
+  const { data: responses = [], isPending: statusesPending, isError: statusesError } = useQuery({
     queryKey: ["myResponses", employee?.id],
-    queryFn: async () => {
-      if (!employee?.id) return [];
-
-      const { data, error } = await supabase
-        .from("survey_responses")
-        .select("*")
-        .eq("employee_id", employee.id);
-
-      if (error) throw error;
-      return data || [];
-    },
+    queryFn: () => fetchOwnResponseStatuses(supabase),
     enabled: !!employee?.id,
-    initialData: [],
   });
 
-  const { data: employees = [] } = useQuery({
-    queryKey: ["employees"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("employees")
-        .select("*")
-        .order("employee_number", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: employeesCount, isPending: countPending, isError: countError } = useQuery({
+    ...countQuery(supabase, "employees"),
     enabled: canManageEmployees,
-    initialData: [],
   });
 
-  const now = new Date();
+  const now = Date.now();
+  const activeSurveys = surveys.filter(survey =>
+    isSurveyOpen(survey, now) && isSurveyRecipient(employee, survey)
+  );
 
-  const userPositionIds =
-    user?.employee_positions
-      ?.map((item) => item.position?.id)
-      .filter(Boolean) || [];
-
-  const activeSurveys = surveys.filter((survey) => {
-    if (survey.status !== "active") return false;
-
-    if (survey.start_date && new Date(survey.start_date) > now) return false;
-    if (survey.end_date && new Date(survey.end_date) < now) return false;
-
-    if (survey.target_type === "all") return true;
-
-    if (
-      survey.target_type === "sector" &&
-      survey.target_sector_ids?.includes(user?.sector_id)
-    ) {
-      return true;
-    }
-
-    if (
-      survey.target_type === "position" &&
-      survey.target_position_ids?.some((positionId) =>
-        userPositionIds.includes(positionId)
-      )
-    ) {
-      return true;
-    }
-
-    if (
-      survey.target_type === "specific" &&
-      survey.target_user_ids?.includes(employee?.id)
-    ) {
-      return true;
-    }
-
-    return false;
-  });
-
-  const respondedIds = new Set(responses.map((response) => response.survey_id));
+  const respondedIds = new Set(responses.map((response) => String(response.survey_id)));
   const pendingSurveys = activeSurveys.filter(
-    (survey) => !respondedIds.has(survey.id)
+    (survey) => hasPermission("respond_surveys") && !respondedIds.has(String(survey.id))
   );
 
   const recentNotifications = (notifications || []).slice(0, 5);
@@ -133,14 +69,14 @@ export default function Dashboard() {
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <StatCard
           title="Questionários Ativos"
-          value={activeSurveys.length}
+          value={surveysPending || surveysError ? "—" : activeSurveys.length}
           icon={FileText}
           color="bg-primary"
         />
 
         <StatCard
           title="Pendentes"
-          value={pendingSurveys.length}
+          value={surveysPending || surveysError || statusesPending || statusesError ? "—" : pendingSurveys.length}
           icon={Clock}
           color="bg-warning"
         />
@@ -148,7 +84,7 @@ export default function Dashboard() {
         {canManageEmployees && (
           <StatCard
             title="Funcionários"
-            value={employees.length}
+            value={countPending || countError ? "—" : employeesCount}
             icon={Users}
             color="bg-chart-5"
           />
@@ -170,7 +106,9 @@ export default function Dashboard() {
           </CardHeader>
 
           <CardContent>
-            {pendingSurveys.length === 0 ? (
+            {surveysPending || surveysError || statusesPending || statusesError ? (
+              <p className="text-sm text-muted-foreground">{surveysError || statusesError ? "Não foi possível consultar os questionários ou as respostas." : "A consultar questionários e respostas..."}</p>
+            ) : pendingSurveys.length === 0 ? (
               <div className="text-center py-8 text-muted-foreground">
                 <CheckCircle2 className="w-10 h-10 mx-auto mb-2 text-success" />
                 <p className="font-medium">Tudo em dia!</p>

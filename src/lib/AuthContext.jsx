@@ -1,167 +1,57 @@
-import React, { createContext, useContext, useEffect, useState } from "react";
-import { supabase } from "@/lib/supabaseClient";
+import { createContext, useContext, useEffect, useState, useMemo, useCallback, useRef, useSyncExternalStore } from 'react';
+import { supabase, authStore } from '@/lib/supabaseClient';
+import { getEmployeePermissions, hasPermission as checkPermission } from '@/lib/permissions';
+import { createRequestGate, fetchEmployee, normalizeEmail, signOutAccount } from '@/lib/auth-flow';
 
 const AuthContext = createContext();
 
 export const AuthProvider = ({ children }) => {
-  const [session, setSession] = useState(null);
-  const [authUser, setAuthUser] = useState(null);
-  const [employee, setEmployee] = useState(null);
-  const [permissions, setPermissions] = useState([]);
-  const [isAuthenticated, setIsAuthenticated] = useState(false);
-  const [isLoadingAuth, setIsLoadingAuth] = useState(true);
+  const { session, initialized, accountEpoch, recovery, recoveryError } = useSyncExternalStore(authStore.subscribe, authStore.getSnapshot);
+  const authUser = session?.user ?? null;
+  const userId = authUser?.id ?? null;
+  const gate = useRef(null);
+  if (!gate.current) gate.current = createRequestGate();
+  const [record, setRecord] = useState({ userId: null, accountEpoch: -1, employee: null, status: 'idle' });
+  const canLoad = initialized && !!userId && recovery === 'none';
+  const loadEmployee = useCallback(async () => {
+    if (!userId || !canLoad) return;
+    const ticket = gate.current.next();
+    const stillCurrent = () => gate.current.isCurrent(ticket) && authStore.getSnapshot().session?.user?.id === userId && authStore.getSnapshot().recovery === 'none' && authStore.getSnapshot().accountEpoch === accountEpoch;
+    setRecord({ userId, accountEpoch, employee: null, status: 'loading' });
+    try {
+      const employee = await fetchEmployee(supabase, userId);
+      if (stillCurrent()) setRecord({ userId, accountEpoch, employee, status: 'ready' });
+    } catch {
+      if (stillCurrent()) setRecord({ userId, accountEpoch, employee: null, status: 'error' });
+    }
+  }, [userId, accountEpoch, canLoad]);
 
   useEffect(() => {
-    loadSession();
+    if (canLoad) void loadEmployee();
+    else { gate.current.invalidate(); setRecord({ userId: null, accountEpoch: -1, employee: null, status: 'idle' }); }
+    return () => gate.current.invalidate();
+  }, [canLoad, loadEmployee]);
 
-    const {
-      data: { subscription },
-    } = supabase.auth.onAuthStateChange((_event, newSession) => {
-      setSession(newSession);
-      setAuthUser(newSession?.user || null);
-      setIsAuthenticated(!!newSession?.user);
-
-      // Importante: sem await aqui dentro. O trabalho vai para fora do callback.
-      setTimeout(async () => {
-        try {
-          if (newSession?.user) {
-            await loadEmployee(newSession.user.id);
-          } else {
-            setEmployee(null);
-            setPermissions([]);
-          }
-        } finally {
-          setIsLoadingAuth(false);
-        }
-      }, 0);
-    });
-
-    return () => subscription.unsubscribe();
-  }, []);
-
-  const loadSession = async () => {
-    setIsLoadingAuth(true);
-
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession();
-
-      setSession(session);
-      setAuthUser(session?.user || null);
-      setIsAuthenticated(!!session?.user);
-
-      if (session?.user) {
-        await loadEmployee(session.user.id);
-      } else {
-        setEmployee(null);
-        setPermissions([]);
-      }
-    } catch (error) {
-      console.error("Erro ao carregar sessão:", error);
-    } finally {
-      setIsLoadingAuth(false);
-    }
-  };
-
-  const loadEmployee = async (authUserId) => {
-    console.log("loadEmployee: início");
-    const { data: employeeData, error: employeeError } = await supabase
-      .from("employees")
-      .select(`
-        *,
-        sector:sectors(*),
-        employee_positions(
-          position:positions(
-            *,
-            position_permissions(
-              permission:permissions(*)
-            )
-          )
-        )
-      `)
-      .eq("auth_user_id", authUserId)
-      .maybeSingle();
-
-    if (employeeError) {
-      console.error("Erro ao carregar funcionário:", employeeError);
-      setEmployee(null);
-      setPermissions([]);
-      return;
-    }
-    console.log("loadEmployee: fim");
-    setEmployee(employeeData);
-
-    const permissionKeys =
-      employeeData?.employee_positions
-        ?.flatMap((ep) =>
-          ep.position?.position_permissions?.map(
-            (pp) => pp.permission?.key
-          ) || []
-        )
-        .filter(Boolean) || [];
-
-    setPermissions([...new Set(permissionKeys)]);
-  };
-
-  const hasPermission = (permissionKey) => {
-    return permissions.includes("total") || permissions.includes(permissionKey);
-  };
-
+  const employee = canLoad && record.userId === userId && record.accountEpoch === accountEpoch && record.status === 'ready' ? record.employee : null;
+  const isLoadingAuth = !initialized || (canLoad && (record.userId !== userId || record.accountEpoch !== accountEpoch || ['idle', 'loading'].includes(record.status)));
+  const permissions = useMemo(() => getEmployeePermissions(employee), [employee]);
+  const hasPermission = useCallback(key => checkPermission(permissions, key), [permissions]);
   const login = async (email, password) => {
-    const { data, error } = await supabase.auth.signInWithPassword({
-      email,
-      password,
-    });
-
-    if (error) {
-      throw error;
-    }
-
+    const { data, error } = await supabase.auth.signInWithPassword({ email: normalizeEmail(email), password });
+    if (error) throw error;
     return data;
   };
-
-  const logout = async () => {
-    await supabase.auth.signOut();
-
-    setSession(null);
-    setAuthUser(null);
-    setEmployee(null);
-    setPermissions([]);
-    setIsAuthenticated(false);
-  };
-
-  const refreshUser = async () => {
-    if (authUser?.id) {
-      await loadEmployee(authUser.id);
-    }
-  };
+  const logout = async () => { await signOutAccount(supabase.auth); };
 
   return (
-    <AuthContext.Provider
-      value={{
-        session,
-        authUser,
-        user: employee,
-        employee,
-        permissions,
-        isAuthenticated,
-        isLoadingAuth,
-        isLoadingPublicSettings: false,
-        authError: null,
-        appPublicSettings: null,
-        authChecked: !isLoadingAuth,
-        login,
-        logout,
-        hasPermission,
-        refreshUser,
-        checkUserAuth: refreshUser,
-        checkAppState: refreshUser,
-        navigateToLogin: () => {
-          window.location.href = "/login";
-        },
-      }}
-    >
+    <AuthContext.Provider value={{
+      session, authUser, accountEpoch, user: employee, employee, permissions,
+      isAuthenticated: !!authUser, isLoadingAuth, isLoadingPublicSettings: false,
+      authError: canLoad && record.userId === userId && record.accountEpoch === accountEpoch && record.status === 'error' ? { type: 'employee_load_failed' } : null,
+      recovery, recoveryError, appPublicSettings: null, authChecked: !isLoadingAuth,
+      login, logout, hasPermission, refreshUser: loadEmployee, checkUserAuth: loadEmployee, checkAppState: loadEmployee,
+      navigateToLogin: () => { window.location.href = '/login'; },
+    }}>
       {children}
     </AuthContext.Provider>
   );
@@ -169,10 +59,6 @@ export const AuthProvider = ({ children }) => {
 
 export const useAuth = () => {
   const context = useContext(AuthContext);
-
-  if (!context) {
-    throw new Error("useAuth must be used within an AuthProvider");
-  }
-
+  if (!context) throw new Error('useAuth must be used within an AuthProvider');
   return context;
 };

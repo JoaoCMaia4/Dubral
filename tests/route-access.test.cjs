@@ -1,0 +1,55 @@
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const {isRegisteredSession,canOpenPage,isSurveyRecipient,canAnswerSurvey,surveyRouteAccess,manualResponseBelongsToSurvey,resolveSurveyRoute} = require('../src/lib/route-access.js');
+const employee = {id:'e1',auth_user_id:'u1',sector_id:'s1',employee_positions:[{position:{id:'p1'}}]};
+const survey = {id:'q1',created_by_id:'e1',status:'active',target_type:'all',is_template:false};
+const other = {...survey,created_by_id:'e2'};
+const ownResponse = {id:'r1',survey_id:'q1',employee_id:'e1'};
+const now = Date.parse('2026-12-14T20:00:00Z');
+const respond = ['respond_surveys'];
+const access = (action, permissions, s=survey, response=null) => surveyRouteAccess(action,permissions,employee,s,response,now);
+const canAnswer = (s=survey, permissions=respond) => canAnswerSurvey(permissions,employee,s,now);
+test('unauthenticated or missing employee denied',()=>{assert.equal(isRegisteredSession(null,employee),false);assert.equal(isRegisteredSession({id:'u1'},null),false);});
+test('employee from previous account denied',()=>assert.equal(isRegisteredSession({id:'u2'},employee),false));
+test('matching registered employee allowed',()=>assert.equal(isRegisteredSession({id:'u1'},employee),true));
+for(const [action,key] of [['employees','manage_employees'],['sectors','manage_sectors'],['positions','manage_positions'],['templates','manage_templates'],['createSurvey','create_own_surveys'],['reports','view_responses']]) {
+  test(`${action}: only matching grant or total`,()=>{assert.equal(canOpenPage(action,[]),false);assert.equal(canOpenPage(action,['respond_surveys']),false);assert.equal(canOpenPage(action,[key]),true);assert.equal(canOpenPage(action,['total']),true);});
+}
+test('reports deny own-only results',()=>assert.equal(canOpenPage('reports',['view_own_responses']),false));
+test('settings separate original capabilities',()=>{assert.equal(canOpenPage('settings',['manage_system']),true);assert.equal(canOpenPage('settings',['view_audit_log']),true);assert.equal(canOpenPage('settings',['manage_positions']),false);});
+test('ordinary pages remain available to registered employees',()=>{for(const a of ['dashboard','profile','surveys','respondSurvey']) assert.equal(canOpenPage(a,[]),true);});
+test('unknown action denied even with total',()=>assert.equal(canOpenPage('unknown',['total']),false));
+test('own editor cannot edit another survey',()=>{assert.equal(access('editSurvey',['create_own_surveys']),'allowed');assert.equal(access('editSurvey',['create_own_surveys'],other),'denied');});
+test('global editor can edit other surveys',()=>assert.equal(access('editSurvey',['create_all_surveys'],other),'allowed'));
+test('owner without edit permission denied',()=>assert.equal(access('editSurvey',[]),'denied'));
+test('own result viewer cannot open other results',()=>{assert.equal(access('surveyResults',['view_own_results']),'allowed');assert.equal(access('surveyResults',['view_own_results'],other),'denied');});
+test('global results grant allows other results',()=>assert.equal(access('surveyResults',['view_all_results'],other),'allowed'));
+test('edit grant does not imply results access',()=>assert.equal(access('surveyResults',['create_all_surveys']),'denied'));
+test('manual response requires global results grant',()=>{assert.equal(access('manualResponse',['view_own_responses']),'denied');assert.equal(access('manualResponse',['view_responses']),'allowed');});
+test('manual response id belongs to survey',()=>{assert.equal(manualResponseBelongsToSurvey({id:'r1',survey_id:'q1'},'q1'),true);assert.equal(manualResponseBelongsToSurvey({id:'r1',survey_id:'q2'},'q1'),false);assert.equal(manualResponseBelongsToSurvey(null,'q1'),false);});
+test('active all recipients with respond grant',()=>assert.equal(canAnswer(),true));
+test('respond permission required even if recipient',()=>assert.equal(canAnswer(survey,[]),false));
+test('respond not granted by creation permission',()=>assert.equal(canAnswer(survey,['create_all_surveys']),false));
+test('sector eligibility',()=>{assert.equal(canAnswer({...survey,target_type:'sector',target_sector_ids:['s1']}),true);assert.equal(canAnswer({...survey,target_type:'sector',target_sector_ids:['s2']}),false);});
+test('position eligibility uses Supabase relation',()=>{assert.equal(canAnswer({...survey,target_type:'position',target_position_ids:['p1']}),true);assert.equal(canAnswer({...survey,target_type:'position',target_position_ids:['p2']}),false);});
+test('individual eligibility',()=>{assert.equal(canAnswer({...survey,target_type:'specific',target_user_ids:['e1']}),true);assert.equal(canAnswer({...survey,target_type:'specific',target_user_ids:['e2']}),false);});
+test('unknown or missing target scope denied',()=>{assert.equal(isSurveyRecipient(employee,{target_type:'unknown'}),false);assert.equal(isSurveyRecipient(employee,{target_type:'sector'}),false);});
+test('draft, scheduled, closed and archived cannot be answered',()=>{for(const status of ['draft','scheduled','closed','archived']) assert.equal(canAnswer({...survey,status}),false);});
+test('date range and invalid date denied',()=>{for(const dates of [{start_date:'2027-01-01'},{end_date:'2026-12-01'},{end_date:'invalid'}]) assert.equal(canAnswer({...survey,...dates}),false);});
+test('history remains read only after closure or permission removal',()=>{assert.equal(access('respondSurvey',respond,{...survey,status:'closed'},ownResponse),'read-only');assert.equal(access('respondSurvey',[],survey,ownResponse),'read-only');});
+test('someone else response or wrong survey cannot unlock history',()=>{assert.equal(access('respondSurvey',[],survey,{...ownResponse,employee_id:'e2'}),'denied');assert.equal(access('respondSurvey',[],survey,{...ownResponse,survey_id:'q2'}),'denied');});
+test('templates and missing records blocked across resource routes',()=>{for(const a of ['editSurvey','surveyResults','manualResponse','respondSurvey']){assert.equal(access(a,['total'],{...survey,is_template:true}),'denied');assert.equal(access(a,['total'],null),'denied');}});
+function mockClient(records) {
+  const calls=[];
+  const client={from(table){const filters=[];calls.push({table,filters});return {select(){return this},eq(k,v){filters.push([k,v]);return this},async maybeSingle(){const data=records[table];if(data instanceof Error) return {error:data};return {data:data??null};}};}};
+  return {client,calls};
+}
+const resolve=(client,action,permissions,responseId)=>resolveSurveyRoute(client,{action,permissions,employee,id:'q1',responseId});
+test('no coarse permission: no database query',async()=>{const {client,calls}=mockClient({surveys:survey});assert.equal(await resolve(client,'manualResponse',[]),'denied');assert.equal(calls.length,0);});
+test('resource ownership validated before page mount',async()=>{const {client,calls}=mockClient({surveys:other});assert.equal(await resolve(client,'editSurvey',['create_own_surveys']),'denied');assert.deepEqual(calls[0].filters,[['id','q1']]);});
+test('missing resource denied',async()=>{const {client}=mockClient({});assert.equal(await resolve(client,'surveyResults',['total']),'denied');});
+test('database error rejects instead of granting access',async()=>{const {client}=mockClient({surveys:new Error('db failure')});await assert.rejects(resolve(client,'surveyResults',['total']),/db failure/);});
+test('historical lookup filters by current employee and survey',async()=>{const {client,calls}=mockClient({surveys:{...survey,status:'closed'},survey_responses:ownResponse});assert.equal(await resolve(client,'respondSurvey',respond),'read-only');assert.deepEqual(calls[1].filters,[['survey_id','q1'],['employee_id','e1']]);});
+test('manual edit rejects wrong survey even if database returns row',async()=>{const {client,calls}=mockClient({surveys:survey,manual_survey_responses:{id:'r1',survey_id:'q2'}});assert.equal(await resolve(client,'manualResponse',['view_responses'],'r1'),'denied');assert.deepEqual(calls[1].filters,[['id','r1'],['survey_id','q1']]);});
+test('manual edit accepts matching survey',async()=>{const {client}=mockClient({surveys:survey,manual_survey_responses:{id:'r1',survey_id:'q1'}});assert.equal(await resolve(client,'manualResponse',['view_responses'],'r1'),'allowed');});
+test('manual response lookup fails closed on error',async()=>{const {client}=mockClient({surveys:survey,manual_survey_responses:new Error('db error')});await assert.rejects(resolve(client,'manualResponse',['view_responses'],'r1'),/db error/);});

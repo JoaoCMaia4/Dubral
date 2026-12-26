@@ -1,261 +1,72 @@
-import React, { useState, useEffect } from "react";
-import {
-  Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter,
-} from "@/components/ui/dialog";
-import { Button } from "@/components/ui/button";
-import { Checkbox } from "@/components/ui/checkbox";
-import { Download } from "lucide-react";
-import * as XLSX from "xlsx";
+import React, { useState, useEffect, useRef } from 'react';
+import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogFooter } from '@/components/ui/dialog';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Download, Loader2 } from 'lucide-react';
+import { supabase } from '@/lib/supabaseClient';
+import { META_COLUMNS, exportColumns, defaultExportSelection, canExportSurvey, assertExportAccess, buildExportData, buildWorkbook, exportFileName, downloadCsv } from '@/lib/survey-export';
 
-const META_COLUMNS = [
-  { key: "employee_number", label: "Nº Funcionário", defaultOn: true },
-  { key: "full_name", label: "Nome Completo", defaultOn: true },
-  { key: "email", label: "Email", defaultOn: false },
-  { key: "sector", label: "Setor", defaultOn: false },
-  { key: "positions", label: "Cargo(s)", defaultOn: false },
-  { key: "timestamp", label: "Data/Hora Resposta", defaultOn: false },
-];
-
-export default function ExportColumnsModal({
-  open,
-  onClose,
-  survey,
-  responses = [],
-}) {
-  const questionCols = (survey?.questions || []).map((question) => ({
-    key: `q_${question.id}`,
-    label: question.title,
-    defaultOn: true,
-    questionId: question.id,
-  }));
-
-  const allCols = [...META_COLUMNS, ...questionCols];
-
-  const [selected, setSelected] = useState({});
-
-  useEffect(() => {
-    if (open) {
-      const init = {};
-      allCols.forEach((column) => {
-        init[column.key] = column.defaultOn;
-      });
-      setSelected(init);
-    }
-  }, [open, survey?.id]);
-
-  const toggle = (key) => {
-    setSelected((previous) => ({
-      ...previous,
-      [key]: !previous[key],
-    }));
+export default function ExportColumnsModal({open,onClose,survey,responses=[],recipients=[],employee,permissions}) {
+  const allCols=exportColumns(survey);
+  const [selected,setSelected]=useState({});
+  const [format,setFormat]=useState('xlsx');
+  const [busy,setBusy]=useState(false);
+  const [error,setError]=useState('');
+  const lock=useRef(false);
+  const alive=useRef(false);
+  useEffect(()=>{alive.current=true; return ()=>{alive.current=false;};},[]);
+  useEffect(()=>{
+    if(open){setSelected(defaultExportSelection(survey));setFormat('xlsx');setError('');}
+  },[open,survey?.id]);
+  const allowed=canExportSurvey(permissions,employee,survey);
+  const selectedCount=allCols.filter(c=>selected[c.key]===true).length;
+  const toggle=key=>setSelected(prev=>({...prev,[key]:!prev[key]}));
+  const handleExport=async()=>{
+    if(!allowed || !selectedCount || !responses.length || lock.current) return;
+    lock.current=true;setBusy(true);setError('');
+    try {
+      const XLSX=format==='xlsx'?await import('xlsx'):null;
+      const data=buildExportData({survey,responses,recipients,selected});
+      const workbook=XLSX?buildWorkbook(XLSX,data):null;
+      const name=exportFileName(survey.title,format);
+      await assertExportAccess(supabase,employee,survey);
+      if(!alive.current) return;
+      if(XLSX) XLSX.writeFile(workbook,name);
+      else downloadCsv(data.rows,name);
+      onClose();
+    } catch(e) { if(alive.current) setError(e?.message || 'Não foi possível exportar os resultados.'); }
+    finally {lock.current=false;if(alive.current)setBusy(false);}
   };
-
-  const getEmployee = (response) => {
-    return response.employee || {};
-  };
-
-  const getPositionNames = (employee) => {
-    return (
-      employee.employee_positions
-        ?.map((item) => item.position?.name)
-        .filter(Boolean)
-        .join("; ") || ""
-    );
-  };
-
-  const getAnswerValue = (response, questionId) => {
-    const value = response.answers?.[questionId];
-
-    if (Array.isArray(value)) return value.join("; ");
-    if (value === undefined || value === null) return "";
-    return String(value);
-  };
-
-  const handleExport = () => {
-    if (!survey || responses.length === 0) return;
-
-    const selectedColumns = allCols.filter((column) => selected[column.key]);
-
-    if (selectedColumns.length === 0) return;
-
-    const headers = selectedColumns.map((column) => column.label);
-
-    const rows = responses.map((response) => {
-      const employee = getEmployee(response);
-
-      return selectedColumns.map((column) => {
-        if (column.key === "employee_number") {
-          return employee.employee_number || "";
-        }
-
-        if (column.key === "full_name") {
-          return employee.full_name || "Anónimo";
-        }
-
-        if (column.key === "email") {
-          return employee.email || "";
-        }
-
-        if (column.key === "sector") {
-          return employee.sector?.name || "";
-        }
-
-        if (column.key === "positions") {
-          return getPositionNames(employee);
-        }
-
-        if (column.key === "timestamp") {
-          return response.created_at
-            ? new Date(response.created_at).toLocaleString("pt-PT")
-            : "";
-        }
-
-        if (column.questionId) {
-          return getAnswerValue(response, column.questionId);
-        }
-
-        return "";
-      });
-    });
-
-    const worksheet = XLSX.utils.aoa_to_sheet([
-      headers,
-      ...rows,
-    ]);
-
-    const workbook = XLSX.utils.book_new();
-    const statisticsRows = [];
-
-    (survey.questions || []).forEach((question) => {
-
-      if (
-        ![
-          "multiple_choice",
-          "checkbox",
-          "dropdown",
-          "yes_no",
-          "scale",
-        ].includes(question.type)
-      ) {
-        return;
-      }
-
-      statisticsRows.push([question.title]);
-      statisticsRows.push(["Opção", "Nº Respostas"]);
-
-      const counts = {};
-
-      responses.forEach((response) => {
-
-        const answer = response.answers?.[question.id];
-
-        if (!answer) return;
-
-        const values = Array.isArray(answer)
-          ? answer
-          : [answer];
-
-        values.forEach((value) => {
-          counts[value] = (counts[value] || 0) + 1;
-        });
-
-      });
-
-      Object.entries(counts).forEach(([option, total]) => {
-        statisticsRows.push([option, total]);
-      });
-
-      statisticsRows.push([]);
-    });
-
-    XLSX.utils.book_append_sheet(
-      workbook,
-      worksheet,
-      "Respostas"
-    );
-
-    const statisticsSheet = XLSX.utils.aoa_to_sheet(statisticsRows);
-
-    XLSX.utils.book_append_sheet(
-      workbook,
-      statisticsSheet,
-      "Estatísticas"
-    );
-
-    const fileName = `${survey.title || "questionario"} - Resultados.xlsx`
-      .replace(/[\\/:*?"<>|]/g, "-");
-
-    XLSX.writeFile(workbook, fileName);
-
-    onClose();
-  };
-
-  const selectedCount = Object.values(selected).filter(Boolean).length;
-
+  const renderColumns=columns=>columns.map(column=>(
+    <label key={column.key} className="flex items-center gap-3 py-1.5 px-2 rounded hover:bg-muted cursor-pointer">
+      <Checkbox checked={!!selected[column.key]} disabled={busy} onCheckedChange={()=>toggle(column.key)}/>
+      <span className="text-sm">{column.label}</span>
+    </label>
+  ));
   return (
-    <Dialog open={open} onOpenChange={onClose}>
-      <DialogContent className="max-w-sm">
-        <DialogHeader>
-          <DialogTitle>Selecionar colunas para exportar</DialogTitle>
-        </DialogHeader>
-
-        <div className="space-y-1 py-2">
-          <p className="text-xs text-muted-foreground mb-3">
-            Escolha as colunas que pretende incluir no ficheiro CSV.
-          </p>
-
-          <div className="space-y-1 max-h-72 overflow-y-auto pr-1">
-            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide pt-1 pb-1">
-              Dados do funcionário
-            </p>
-
-            {META_COLUMNS.map((column) => (
-              <label
-                key={column.key}
-                className="flex items-center gap-3 py-1.5 px-2 rounded hover:bg-muted cursor-pointer"
-              >
-                <Checkbox
-                  checked={!!selected[column.key]}
-                  onCheckedChange={() => toggle(column.key)}
-                />
-                <span className="text-sm">{column.label}</span>
-              </label>
-            ))}
-
-            {questionCols.length > 0 && (
-              <>
-                <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide pt-3 pb-1">
-                  Perguntas
-                </p>
-
-                {questionCols.map((column) => (
-                  <label
-                    key={column.key}
-                    className="flex items-center gap-3 py-1.5 px-2 rounded hover:bg-muted cursor-pointer"
-                  >
-                    <Checkbox
-                      checked={!!selected[column.key]}
-                      onCheckedChange={() => toggle(column.key)}
-                    />
-                    <span className="text-sm">{column.label}</span>
-                  </label>
-                ))}
-              </>
-            )}
+    <Dialog open={open && allowed} onOpenChange={next=>{if(!next && !lock.current)onClose();}}>
+      <DialogContent className="max-w-sm" onEscapeKeyDown={e=>{if(busy)e.preventDefault();}} onPointerDownOutside={e=>{if(busy)e.preventDefault();}}>
+        <DialogHeader><DialogTitle>Selecionar colunas para exportar</DialogTitle></DialogHeader>
+        <div className="space-y-3 py-2">
+          <fieldset disabled={busy} className="space-y-2">
+            <legend className="text-xs font-semibold text-muted-foreground">Formato do ficheiro</legend>
+            <label className="flex items-center gap-2 text-sm"><input type="radio" name="export-format" checked={format==='xlsx'} onChange={()=>setFormat('xlsx')}/> Excel (.xlsx) — respostas e estatísticas</label>
+            <label className="flex items-center gap-2 text-sm"><input type="radio" name="export-format" checked={format==='csv'} onChange={()=>setFormat('csv')}/> CSV (.csv) — respostas</label>
+          </fieldset>
+          <p className="text-xs text-muted-foreground">{format==='xlsx'?'As estatísticas por pergunta incluem apenas as perguntas selecionadas.':'CSV separado por ponto e vírgula. Para preservar zeros iniciais nos números de funcionário ao abrir no Excel, prefira o formato XLSX.'}</p>
+          <div className="flex gap-2"><Button size="sm" variant="outline" disabled={busy} onClick={()=>setSelected(Object.fromEntries(allCols.map(c=>[c.key,true])))}>Selecionar todas</Button><Button size="sm" variant="outline" disabled={busy} onClick={()=>setSelected({})}>Limpar</Button></div>
+          <div className="space-y-1 max-h-60 overflow-y-auto pr-1">
+            <p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide pt-1 pb-1">Dados do funcionário</p>
+            {renderColumns(META_COLUMNS)}
+            {allCols.length>META_COLUMNS.length && <><p className="text-xs font-semibold text-muted-foreground uppercase tracking-wide pt-3 pb-1">Perguntas</p>{renderColumns(allCols.slice(META_COLUMNS.length))}</>}
           </div>
+          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
         </div>
-
         <DialogFooter className="gap-2">
-          <Button variant="outline" onClick={onClose}>
-            Cancelar
-          </Button>
-
-          <Button
-            onClick={handleExport}
-            disabled={selectedCount === 0 || responses.length === 0}
-          >
-            <Download className="w-4 h-4 mr-2" />
-            Exportar ({selectedCount} col.)
+          <Button variant="outline" disabled={busy} onClick={onClose}>Cancelar</Button>
+          <Button onClick={handleExport} disabled={busy || !allowed || !selectedCount || !responses.length}>
+            {busy?<Loader2 className="w-4 h-4 mr-2 animate-spin"/>:<Download className="w-4 h-4 mr-2"/>}
+            {busy?'A exportar…':`Exportar (${selectedCount} col.)`}
           </Button>
         </DialogFooter>
       </DialogContent>

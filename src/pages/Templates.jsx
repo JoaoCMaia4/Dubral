@@ -1,3 +1,5 @@
+import { surveyListQuery, fetchTemplates } from "@/lib/survey-list";
+import { copySurveyDraft } from "@/lib/survey-builder";
 import React, { useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
@@ -22,57 +24,21 @@ export default function Templates() {
   const [templateName, setTemplateName] = useState("");
   const [selectedSurvey, setSelectedSurvey] = useState(null);
 
-  const { data: templates = [], isLoading } = useQuery({
+  const { data: templates = [], isLoading, isError: templatesError, refetch: refetchTemplates } = useQuery({
     queryKey: ["templates"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("surveys")
-        .select("*")
-        .eq("is_template", true)
-        .order("created_at", { ascending: false });
-
-      if (error) throw error;
-      return data || [];
-    },
+    queryFn: () => fetchTemplates(supabase),
   });
 
-  const { data: surveys = [] } = useQuery({
-    queryKey: ["surveys"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("surveys")
-        .select("*")
-        .eq("is_template", false)
-        .order("created_at", { ascending: false })
-        .limit(100);
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: surveys = [], isPending: sourcesPending, isError: sourcesError } = useQuery({
+    ...surveyListQuery(supabase),
+    enabled: saveDialog,
   });
 
   const createFromTemplate = useMutation({
     mutationFn: async (template) => {
-      const {
-        id,
-        created_at,
-        updated_at,
-        response_count,
-        template_name,
-        ...data
-      } = template;
-
-      const { error } = await supabase
-        .from("surveys")
-        .insert({
-          ...data,
-          title: `${template.template_name || template.title} (Cópia)`,
-          is_template: false,
-          template_name: null,
-          status: "draft",
-          response_count: 0,
-          created_by_id: employee?.id || null,
-        });
+      const { error } = await supabase.from("surveys").insert(copySurveyDraft(template, {
+        title: `${template.template_name || template.title} (Cópia)`, employeeId: employee?.id,
+      }));
 
       if (error) throw error;
     },
@@ -89,29 +55,13 @@ export default function Templates() {
 
   const saveAsTemplate = useMutation({
     mutationFn: async () => {
-      if (!selectedSurvey) throw new Error("Seleciona um questionário.");
+      const source = surveys.find(s => s.id === selectedSurvey?.id);
+      if (!source || sourcesError || sourcesPending) throw new Error("Seleciona um questionário disponível.");
 
-      const {
-        id,
-        created_at,
-        updated_at,
-        response_count,
-        ...data
-      } = selectedSurvey;
-
-      const finalName = templateName.trim() || selectedSurvey.title;
-
-      const { error } = await supabase
-        .from("surveys")
-        .insert({
-          ...data,
-          title: finalName,
-          template_name: finalName,
-          is_template: true,
-          status: "draft",
-          response_count: 0,
-          created_by_id: employee?.id || null,
-        });
+      const finalName = templateName.trim() || source.title;
+      const { error } = await supabase.from("surveys").insert(copySurveyDraft(source, {
+        title: finalName, employeeId: employee?.id, template: true,
+      }));
 
       if (error) throw error;
     },
@@ -163,7 +113,9 @@ export default function Templates() {
         </Button>
       </div>
 
-      {isLoading ? (
+      {templatesError ? (
+        <p role="alert" className="text-destructive">Não foi possível consultar os modelos. <Button variant="outline" onClick={() => refetchTemplates()}>Tentar novamente</Button></p>
+      ) : isLoading ? (
         <div className="text-center py-12">
           <Loader2 className="w-6 h-6 animate-spin mx-auto text-muted-foreground" />
         </div>
@@ -233,7 +185,11 @@ export default function Templates() {
               <Label>Selecionar questionário</Label>
 
               <div className="space-y-2 max-h-48 overflow-y-auto border rounded-lg p-3">
-                {surveys.length === 0 ? (
+                {sourcesError ? (
+                  <p role="alert" className="text-sm text-destructive">Não foi possível consultar os questionários.</p>
+                ) : sourcesPending ? (
+                  <p className="text-sm text-muted-foreground">A carregar questionários...</p>
+                ) : surveys.length === 0 ? (
                   <p className="text-sm text-muted-foreground">
                     Ainda não existem questionários para guardar como modelo.
                   </p>
@@ -271,7 +227,7 @@ export default function Templates() {
 
             <Button
               onClick={() => saveAsTemplate.mutate()}
-              disabled={!selectedSurvey || saveAsTemplate.isPending}
+              disabled={!selectedSurvey || sourcesPending || sourcesError || !surveys.some(s => s.id === selectedSurvey.id) || saveAsTemplate.isPending}
             >
               {saveAsTemplate.isPending && (
                 <Loader2 className="w-4 h-4 mr-2 animate-spin" />

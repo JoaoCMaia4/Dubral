@@ -1,11 +1,12 @@
+import { useState } from "react";
 import { Toaster } from "sonner"
 import { QueryClientProvider } from '@tanstack/react-query'
-import { queryClientInstance } from '@/lib/query-client'
-import { BrowserRouter as Router, Route, Routes, Navigate } from 'react-router-dom';
+import { createQueryClient } from '@/lib/query-client'
+import { BrowserRouter as Router, Route, Routes, Navigate, useLocation } from 'react-router-dom';
 import PageNotFound from './lib/PageNotFound';
 import { AuthProvider, useAuth } from '@/lib/AuthContext';
-import UserNotRegisteredError from '@/components/UserNotRegisteredError';
 import ProtectedRoute from '@/components/ProtectedRoute';
+import RouteAccess from '@/components/RouteAccess';
 
 // Auth pages
 import Login from '@/pages/Login';
@@ -32,7 +33,12 @@ import Reports from '@/pages/Reports';
 import Settings from '@/pages/Settings';
 
 const AuthenticatedApp = () => {
-  const { isLoadingAuth, isLoadingPublicSettings, authError, navigateToLogin } = useAuth();
+  const { isLoadingAuth, isLoadingPublicSettings, recovery } = useAuth();
+  const location = useLocation();
+
+  if ((recovery === "pending" || recovery === "verified") && location.pathname !== "/reset-password") {
+    return <Navigate to="/reset-password" replace />;
+  }
 
   if (isLoadingPublicSettings || isLoadingAuth) {
     return (
@@ -43,15 +49,6 @@ const AuthenticatedApp = () => {
         </div>
       </div>
     );
-  }
-
-  if (authError) {
-    if (authError.type === 'user_not_registered') {
-      return <UserNotRegisteredError />;
-    } else if (authError.type === 'auth_required') {
-      navigateToLogin();
-      return null;
-    }
   }
 
   return (
@@ -67,20 +64,20 @@ const AuthenticatedApp = () => {
         <Route element={<AppLayout />}>
           <Route path="/" element={<Dashboard />} />
           <Route path="/profile" element={<Profile />} />
-          <Route path="/employees" element={<Employees />} />
-          <Route path="/sectors" element={<Sectors />} />
-          <Route path="/positions" element={<Positions />} />
+          <Route path="/employees" element={<RouteAccess action="employees"><Employees /></RouteAccess>} />
+          <Route path="/sectors" element={<RouteAccess action="sectors"><Sectors /></RouteAccess>} />
+          <Route path="/positions" element={<RouteAccess action="positions"><Positions /></RouteAccess>} />
           <Route path="/surveys" element={<Surveys />} />
-          <Route path="/surveys/new" element={<SurveyBuilder />} />
-          <Route path="/surveys/:id/edit" element={<SurveyBuilder />} />
-          <Route path="/surveys/:id/respond" element={<SurveyRespond />} />
-          <Route path="/surveys/:id/results" element={<SurveyResults />} />
-          <Route path="/surveys/:id/manual-response" element={<ManualSurveyResponse />} />
-          <Route path="/surveys/:id/manual-response/:responseId" element={<ManualSurveyResponse />}/>
-          <Route path="/results" element={<Reports />} />
-          <Route path="/templates" element={<Templates />} />
-          <Route path="/reports" element={<Reports />} />
-          <Route path="/settings" element={<Settings />} />
+          <Route path="/surveys/new" element={<RouteAccess action="createSurvey"><SurveyBuilder /></RouteAccess>} />
+          <Route path="/surveys/:id/edit" element={<RouteAccess action="editSurvey" resource><SurveyBuilder /></RouteAccess>} />
+          <Route path="/surveys/:id/respond" element={<RouteAccess action="respondSurvey" resource><SurveyRespond /></RouteAccess>} />
+          <Route path="/surveys/:id/results" element={<RouteAccess action="surveyResults" resource><SurveyResults /></RouteAccess>} />
+          <Route path="/surveys/:id/manual-response" element={<RouteAccess action="manualResponse" resource><ManualSurveyResponse /></RouteAccess>} />
+          <Route path="/surveys/:id/manual-response/:responseId" element={<RouteAccess action="manualResponse" resource><ManualSurveyResponse /></RouteAccess>}/>
+          <Route path="/results" element={<RouteAccess action="reports"><Reports /></RouteAccess>} />
+          <Route path="/templates" element={<RouteAccess action="templates"><Templates /></RouteAccess>} />
+          <Route path="/reports" element={<RouteAccess action="reports"><Reports /></RouteAccess>} />
+          <Route path="/settings" element={<RouteAccess action="settings"><Settings /></RouteAccess>} />
         </Route>
       </Route>
 
@@ -89,17 +86,31 @@ const AuthenticatedApp = () => {
   );
 };
 
+// A separate query cache for each authenticated account prevents reuse of another
+// employee's cached data on logout/login in the same browser session.
+function AccountApp() {
+  const [queryClient] = useState(createQueryClient);
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AuthenticatedApp />
+      <Toaster position="bottom-right" richColors closeButton duration={4000} />
+    </QueryClientProvider>
+  );
+}
+
+function SessionApp() {
+  const { authUser, accountEpoch } = useAuth();
+  return <AccountApp key={`${authUser?.id ?? 'anonymous'}:${accountEpoch}`} />;
+}
+
 function App() {
   return (
     <AuthProvider>
-      <QueryClientProvider client={queryClientInstance}>
-        <Router>
-          <AuthenticatedApp />
-        </Router>
-        <Toaster position="bottom-right" richColors closeButton duration={4000} />
-      </QueryClientProvider>
+      <Router>
+        <SessionApp />
+      </Router>
     </AuthProvider>
-  )
+  );
 }
 
-export default App
+export default App;

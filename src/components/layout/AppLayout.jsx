@@ -6,26 +6,12 @@ import { useAuth } from "@/lib/AuthContext";
 import Sidebar from "./Sidebar";
 import Header from "./Header";
 import { cn } from "@/lib/utils";
-import ReminderChecker from "@/components/ReminderChecker";
 
 export default function AppLayout() {
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
-  const { user, employee, authUser, permissions, hasPermission } = useAuth();
-
-  const { data: positions = [] } = useQuery({
-    queryKey: ["positions"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("positions")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
-  });
+  const { employee, authUser, permissions, hasPermission } = useAuth();
 
   const { data: notifications = [] } = useQuery({
     queryKey: ["notifications", employee?.id],
@@ -34,7 +20,7 @@ export default function AppLayout() {
 
       const { data, error } = await supabase
         .from("notifications")
-        .select("*")
+        .select("id,title,message,read,created_at")
         .eq("employee_id", employee.id)
         .order("created_at", { ascending: false })
         .limit(20);
@@ -47,7 +33,6 @@ export default function AppLayout() {
       return data || [];
     },
     enabled: !!employee?.id,
-    initialData: [],
   });
 
   const layoutUser = employee
@@ -82,23 +67,17 @@ export default function AppLayout() {
 
       <div className={cn("hidden md:block")}>
         <Sidebar
-          user={layoutUser}
-          positions={positions}
           collapsed={collapsed}
           onToggle={() => setCollapsed(!collapsed)}
-          hasPermission={hasPermission}
         />
       </div>
 
       {mobileOpen && (
         <div className="md:hidden fixed inset-y-0 left-0 z-40">
           <Sidebar
-            user={layoutUser}
-            positions={positions}
             collapsed={false}
             onToggle={() => setMobileOpen(false)}
             onNavigate={() => setMobileOpen(false)}
-            hasPermission={hasPermission}
           />
         </div>
       )}
@@ -110,7 +89,6 @@ export default function AppLayout() {
         onMobileToggle={() => setMobileOpen(!mobileOpen)}
       />
 
-      <ReminderChecker user={layoutUser} positions={positions} />
 
       <main
         className={cn(
@@ -124,7 +102,6 @@ export default function AppLayout() {
               user: layoutUser,
               employee,
               authUser,
-              positions,
               notifications,
               permissions,
               hasPermission,
