@@ -264,7 +264,7 @@ export default function SurveyResults() {
                           </BarChart>
                         </ResponsiveContainer>
 
-                        {question.type !== "checkbox" && <ResponsiveContainer width="100%" height={200}>
+                        {question.type !== "checkbox" && <ResponsiveContainer width="100%" height={240}>
                           <PieChart>
                             <Pie
                               data={chartData.map(({ name, value }) => ({ name, value }))}
