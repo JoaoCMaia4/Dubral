@@ -1,4 +1,6 @@
+import { countQuery } from "@/lib/data-queries";
 import React from "react";
+import { useAuth } from "@/lib/AuthContext";
 import { supabase } from "@/lib/supabaseClient";
 import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -16,8 +18,12 @@ import { format } from "date-fns";
 import { pt } from "date-fns/locale";
 
 export default function Settings() {
+  const { hasPermission } = useAuth();
+  const canManageSystem = hasPermission("manage_system");
+  const canViewAudit = hasPermission("view_audit_log");
   const { data: auditLogs = [], isLoading } = useQuery({
     queryKey: ["auditLogs"],
+    enabled: canViewAudit,
     queryFn: async () => {
       const { data, error } = await supabase
         .from("audit_logs")
@@ -35,46 +41,16 @@ export default function Settings() {
     initialData: [],
   });
 
-  const { data: employees = [] } = useQuery({
-    queryKey: ["employees"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("employees")
-        .select("*")
-        .order("employee_number", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
-    initialData: [],
+  const { data: employeesCount = "—", isError: employeesCountError } = useQuery({
+    ...countQuery(supabase, "employees"), enabled: canManageSystem,
   });
 
-  const { data: sectors = [] } = useQuery({
-    queryKey: ["sectors"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("sectors")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
-    initialData: [],
+  const { data: sectorsCount = "—", isError: sectorsCountError } = useQuery({
+    ...countQuery(supabase, "sectors"), enabled: canManageSystem,
   });
 
-  const { data: positions = [] } = useQuery({
-    queryKey: ["positions"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("positions")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
-    initialData: [],
+  const { data: positionsCount = "—", isError: positionsCountError } = useQuery({
+    ...countQuery(supabase, "positions"), enabled: canManageSystem,
   });
 
   const actionLabels = {
@@ -101,7 +77,7 @@ export default function Settings() {
         </p>
       </div>
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+      {canManageSystem && <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
         <Card className="p-5">
           <div className="flex items-center gap-3">
             <div className="w-10 h-10 rounded-lg bg-primary/10 flex items-center justify-center">
@@ -110,7 +86,7 @@ export default function Settings() {
 
             <div>
               <p className="text-sm text-muted-foreground">Funcionários</p>
-              <p className="text-xl font-bold">{employees.length}</p>
+              <p className="text-xl font-bold">{employeesCountError ? "—" : employeesCount}</p>
             </div>
           </div>
         </Card>
@@ -123,7 +99,7 @@ export default function Settings() {
 
             <div>
               <p className="text-sm text-muted-foreground">Cargos</p>
-              <p className="text-xl font-bold">{positions.length}</p>
+              <p className="text-xl font-bold">{positionsCountError ? "—" : positionsCount}</p>
             </div>
           </div>
         </Card>
@@ -136,13 +112,13 @@ export default function Settings() {
 
             <div>
               <p className="text-sm text-muted-foreground">Setores</p>
-              <p className="text-xl font-bold">{sectors.length}</p>
+              <p className="text-xl font-bold">{sectorsCountError ? "—" : sectorsCount}</p>
             </div>
           </div>
         </Card>
-      </div>
+      </div>}
 
-      <Card>
+      {canViewAudit && <Card>
         <CardHeader>
           <CardTitle className="flex items-center gap-2">
             <Clock className="w-5 h-5" />
@@ -218,7 +194,7 @@ export default function Settings() {
             </Table>
           </div>
         </CardContent>
-      </Card>
+      </Card>}
     </div>
   );
 }

@@ -1,4 +1,6 @@
-import React, { useState, useEffect } from "react";
+import { catalogQuery } from "@/lib/data-queries";
+import { includesId, toggleTargetId, fetchRecipientEmployees } from "@/lib/survey-targeting";
+import React, { useState, useRef } from "react";
 import { useNavigate, useParams, useOutletContext } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -15,136 +17,84 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
-import { Plus, Save, Send, ArrowLeft, Loader2 } from "lucide-react";
+import { Plus, Save, Send, ArrowLeft, Loader2, Info } from "lucide-react";
 import { toast } from "sonner";
+import { countNotificationRecipients, publicationEstimate } from "@/lib/email-publication";
 import QuestionEditor from "@/components/surveys/QuestionEditor";
-
-const toDatetimeLocalValue = (value) => {
-  if (!value) return "";
-
-  const date = new Date(value);
-
-  if (Number.isNaN(date.getTime())) {
-    return "";
-  }
-
-  const pad = (number) => String(number).padStart(2, "0");
-
-  const year = date.getFullYear();
-  const month = pad(date.getMonth() + 1);
-  const day = pad(date.getDate());
-  const hours = pad(date.getHours());
-  const minutes = pad(date.getMinutes());
-
-  return `${year}-${month}-${day}T${hours}:${minutes}`;
-};
-
-const datetimeLocalToIso = (value) => {
-  if (!value) return null;
-
-  const date = new Date(value);
-
-  if (Number.isNaN(date.getTime())) {
-    return null;
-  }
-
-  return date.toISOString();
-};
+import { buildSurveyPayload, moveQuestion, questionStructureLocked, toDatetimeLocalValue } from "@/lib/survey-builder";
 
 export default function SurveyBuilder() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { employee, positions = [] } = useOutletContext();
-  const queryClient = useQueryClient();
-  const isEdit = !!id;
-
-  const [form, setForm] = useState({
-    title: "",
-    description: "",
-    questions: [],
-    target_type: "all",
-    target_sector_ids: [],
-    target_position_ids: [],
-    target_user_ids: [],
-    start_date: "",
-    end_date: "",
-    is_template: false,
-  });
-
-  const { data: existingSurvey } = useQuery({
+  const { data: existingSurvey, isPending, isError, refetch } = useQuery({
     queryKey: ["survey", id],
     queryFn: async () => {
-      const { data, error } = await supabase
-        .from("surveys")
-        .select("*")
-        .eq("id", id)
-        .maybeSingle();
-
+      const { data, error } = await supabase.from("surveys").select("*").eq("id", id).maybeSingle();
       if (error) throw error;
       return data;
     },
-    enabled: isEdit,
+    enabled: !!id,
   });
+  if (id && !existingSurvey && isPending) return <div className="py-12 text-center"><Loader2 className="inline w-6 h-6 animate-spin" /> A carregar questionário...</div>;
+  if (id && !existingSurvey) return <div className="space-y-3 py-8"><p>{isError ? "Não foi possível carregar o questionário." : "Questionário não encontrado."}</p><Button variant="outline" onClick={() => navigate("/surveys")}>Voltar</Button>{isError && <Button onClick={() => refetch()}>Tentar novamente</Button>}</div>;
+  return <SurveyEditor key={id || "new"} id={id} initialSurvey={existingSurvey} />;
+}
+
+function SurveyEditor({ id, initialSurvey }) {
+  const navigate = useNavigate();
+  const { employee } = useOutletContext();
+  const queryClient = useQueryClient();
+  const isEdit = !!id;
+  // Snapshot once: a background refetch must not erase unsaved edits.
+  const [existingSurvey] = useState(initialSurvey ?? null);
+  const structureLocked = questionStructureLocked(existingSurvey);
+  const submitting = useRef(false);
+  const questionSequence = useRef(0);
+  const [form, setForm] = useState(() => ({
+    title: existingSurvey?.title || "",
+    description: existingSurvey?.description || "",
+    questions: existingSurvey?.questions || [],
+    target_type: existingSurvey ? existingSurvey.target_type ?? "" : "all",
+    target_sector_ids: existingSurvey?.target_sector_ids || [],
+    target_position_ids: existingSurvey?.target_position_ids || [],
+    target_user_ids: existingSurvey?.target_user_ids || [],
+    start_date: toDatetimeLocalValue(existingSurvey?.start_date),
+    end_date: toDatetimeLocalValue(existingSurvey?.end_date),
+    is_template: existingSurvey?.is_template || false,
+  }));
 
   const { data: sectors = [] } = useQuery({
-    queryKey: ["sectors"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("sectors")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+    ...catalogQuery(supabase, "sectors"),
   });
 
-  const { data: users = [] } = useQuery({
-    queryKey: ["employees"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("employees")
-        .select("*")
-        .order("employee_number", { ascending: true });
+  const { data: positions = [] } = useQuery(catalogQuery(supabase, "positions"));
 
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: users = [], isPending: recipientsPending, isError: recipientsError } = useQuery({
+    queryKey: ["employees", "survey-recipients"],
+    queryFn: () => fetchRecipientEmployees(supabase),
+    select: employees => [...employees].sort((a, b) => String(a.employee_number ?? "").localeCompare(String(b.employee_number ?? ""), "pt", { numeric: true })),
   });
 
-  useEffect(() => {
-    if (!existingSurvey) return;
-
-    setForm({
-      title: existingSurvey.title || "",
-      description: existingSurvey.description || "",
-      questions: existingSurvey.questions || [],
-      target_type: existingSurvey.target_type || "all",
-      target_sector_ids: existingSurvey.target_sector_ids || [],
-      target_position_ids: existingSurvey.target_position_ids || [],
-      target_user_ids: existingSurvey.target_user_ids || [],
-      start_date: toDatetimeLocalValue(existingSurvey.start_date),
-      end_date: toDatetimeLocalValue(existingSurvey.end_date),
-      is_template: existingSurvey.is_template || false,
-    });
-  }, [existingSurvey]);
+  const canPublish = (!existingSurvey || existingSurvey.status === "draft") && !form.is_template;
+  const quotaQuery = useQuery({
+    queryKey: ["survey-email-quota", employee?.id],
+    queryFn: async () => {
+      const {data,error} = await supabase.functions.invoke("send-survey-notification", {body:{action:"quota"}});
+      if(error) throw error;
+      return data;
+    },
+    enabled: canPublish,
+    staleTime: 30000,
+    refetchInterval: 60000,
+    retry: false,
+  });
+  const recipientCount = countNotificationRecipients(users,form);
+  const estimate = !recipientsPending && !recipientsError ? publicationEstimate(quotaQuery.data,recipientCount,{startDate:form.start_date,endDate:form.end_date}) : null;
+  const formatSendTime = value => new Intl.DateTimeFormat("pt-PT",{dateStyle:"short",timeStyle:"short",timeZone:"Europe/Lisbon"}).format(value);
 
   const saveMutation = useMutation({
     mutationFn: async ({ data, status }) => {
-      const payload = {
-        title: data.title.trim(),
-        description: data.description?.trim() || null,
-        questions: data.questions || [],
-        target_type: data.target_type || "all",
-        target_sector_ids: data.target_sector_ids || [],
-        target_position_ids: data.target_position_ids || [],
-        target_user_ids: data.target_user_ids || [],
-        start_date: datetimeLocalToIso(data.start_date),
-        end_date: datetimeLocalToIso(data.end_date),
-        is_template: data.is_template || false,
-        status,
-        created_by_id: employee?.id || null,
-      };
+      const payload = buildSurveyPayload(data, status, existingSurvey);
 
       let savedSurvey = null;
 
@@ -153,6 +103,7 @@ export default function SurveyBuilder() {
           .from("surveys")
           .update(payload)
           .eq("id", id)
+          .eq("status", existingSurvey.status)
           .select()
           .single();
 
@@ -162,7 +113,7 @@ export default function SurveyBuilder() {
       } else {
         const { data: createdSurvey, error } = await supabase
           .from("surveys")
-          .insert(payload)
+          .insert({ ...payload, created_by_id: employee?.id || null })
           .select()
           .single();
 
@@ -172,14 +123,16 @@ export default function SurveyBuilder() {
       }
 
       // Só envia o email já se o questionário já estiver ativo (sem data de
-      // início ou com data de início no passado). Se o início for no futuro,
-      // o envio é feito automaticamente pelo agendamento (cron) na hora certa.
+      // início ou com data de início no passado). O Cron do servidor processa
+      // envios agendados e pendentes quando estiver configurado.
       const startsNow =
         !payload.start_date || new Date(payload.start_date) <= new Date();
       const alreadyNotified = !!savedSurvey?.notification_sent_at;
+      const publishing = !existingSurvey || existingSurvey.status === "draft";
+      const hasEnded = payload.end_date && Date.parse(payload.end_date) <= Date.now();
 
-      // Ativo, mas com início futuro: o email será enviado pelo agendamento
-      if (status === "active" && savedSurvey?.id && !startsNow) {
+      // Ativo, mas com início futuro: não enviar imediatamente.
+      if (publishing && status === "active" && savedSurvey?.id && !startsNow) {
         return {
           savedSurvey,
           emailStatus: "scheduled",
@@ -190,19 +143,21 @@ export default function SurveyBuilder() {
         status === "active" &&
         savedSurvey?.id &&
         startsNow &&
+        publishing &&
+        !hasEnded &&
         !alreadyNotified
       ) {
-        const { data: emailData, error: emailError } =
-          await supabase.functions.invoke("send-survey-notification", {
-            body: {
-              survey_id: savedSurvey.id,
-              app_url: window.location.origin,
-            },
-          });
+        let emailData, emailError;
+        try {
+          ({ data: emailData, error: emailError } = await supabase.functions.invoke("send-survey-notification", {
+            body: { survey_id: savedSurvey.id },
+          }));
+        } catch (error) {
+          // The survey already exists. Do not retry its insertion because email failed.
+          emailError = error;
+        }
 
         if (emailError) {
-          console.error("Erro ao enviar emails:", emailError);
-
           return {
             savedSurvey,
             emailStatus: "error",
@@ -211,8 +166,6 @@ export default function SurveyBuilder() {
         }
 
         if (emailData?.error) {
-          console.error("Erro da função de email:", emailData.error);
-
           return {
             savedSurvey,
             emailStatus: "error",
@@ -220,9 +173,7 @@ export default function SurveyBuilder() {
           };
         }
 
-        if (emailData?.errors?.length > 0) {
-          console.warn("Alguns emails falharam:", emailData.errors);
-
+        if (emailData?.errors?.length > 0 || emailData?.pending > 0) {
           return {
             savedSurvey,
             emailStatus: "partial",
@@ -246,27 +197,26 @@ export default function SurveyBuilder() {
     onSuccess: (result, variables) => {
       queryClient.invalidateQueries({ queryKey: ["surveys"] });
       queryClient.invalidateQueries({ queryKey: ["survey", id] });
+      queryClient.invalidateQueries({ queryKey: ["survey-email-quota"] });
 
-      if (variables.status === "active") {
+      if (variables.status === "active" && (!existingSurvey || existingSurvey.status === "draft")) {
         if (result?.emailStatus === "scheduled") {
           toast.success(
-            "Questionário publicado. O email será enviado automaticamente à hora de início."
+            "Questionário agendado. O envio será processado pelo agendamento do servidor, se ativo."
           );
         } else if (result?.emailStatus === "sent") {
           toast.success(
-            `Questionário publicado. Emails enviados: ${
-              result.emailData?.sent || 0
+            `Questionário publicado. Emails aceites: ${
+              (result.emailData?.sent || 0) + (result.emailData?.already_sent || 0)
             }/${result.emailData?.total || 0}.`
           );
         } else if (result?.emailStatus === "partial") {
           toast.warning(
-            `Questionário publicado. Emails enviados: ${
-              result.emailData?.sent || 0
-            }/${result.emailData?.total || 0}.`
+            `Questionário publicado. Emails aceites: ${(result.emailData?.sent || 0) + (result.emailData?.already_sent || 0)}/${result.emailData?.total || 0}. Em espera automática: ${result.emailData?.pending || 0}. Falhas a rever: ${result.emailData?.errors?.length || 0}.`
           );
         } else if (result?.emailStatus === "error") {
           toast.warning(
-            "Questionário publicado, mas houve erro ao enviar os emails."
+            "Questionário publicado, mas não foi possível confirmar os emails. O servidor continuará a processar os pendentes se o agendamento estiver ativo."
           );
         } else {
           toast.success("Questionário publicado.");
@@ -279,81 +229,43 @@ export default function SurveyBuilder() {
     },
 
     onError: (err) => {
-      console.error(err);
       toast.error(err.message || "Erro ao guardar questionário.");
     },
+    onSettled: () => { submitting.current = false; },
   });
 
   const addQuestion = () => {
+    if (structureLocked) return;
     const newQuestion = {
-      id: `q_${Date.now()}`,
-      type: "short_text",
-      title: "",
-      required: false,
-      options: [],
-      min_value: 1,
-      max_value: 5,
+      id: `q_${globalThis.crypto?.randomUUID?.() || `${Date.now()}_${++questionSequence.current}`}`,
+      type: "short_text", title: "", required: false, options: [], min_value: 1, max_value: 5,
     };
-
-    setForm({
-      ...form,
-      questions: [...form.questions, newQuestion],
-    });
+    setForm(previous => ({ ...previous, questions: [...previous.questions, newQuestion] }));
   };
 
   const updateQuestion = (index, question) => {
-    const questions = [...form.questions];
-    questions[index] = question;
-
-    setForm({
-      ...form,
-      questions,
-    });
+    setForm(previous => ({ ...previous, questions: previous.questions.map((q, i) => i === index ? question : q) }));
   };
 
   const removeQuestion = (index) => {
-    setForm({
-      ...form,
-      questions: form.questions.filter(
-        (_, questionIndex) => questionIndex !== index
-      ),
-    });
+    if (structureLocked) return;
+    setForm(previous => ({ ...previous, questions: previous.questions.filter((_, i) => i !== index) }));
+  };
+
+  const reorderQuestion = (from, to) => {
+    setForm(previous => ({ ...previous, questions: moveQuestion(previous.questions, from, to) }));
   };
 
   const handleSave = (status) => {
-    if (!form.title?.trim()) {
-      toast.error("O título do questionário é obrigatório.");
+    if (submitting.current) return;
+    try {
+      buildSurveyPayload(form, status, existingSurvey);
+    } catch (error) {
+      toast.error(error.message);
       return;
     }
-
-    if (!form.questions?.length) {
-      toast.error("Adicione pelo menos uma pergunta.");
-      return;
-    }
-
-    const hasEmptyQuestion = form.questions.some(
-      (question) => !question.title?.trim()
-    );
-
-    if (hasEmptyQuestion) {
-      toast.error("Todas as perguntas precisam de ter título.");
-      return;
-    }
-
-    if (form.start_date && form.end_date) {
-      const startDate = new Date(form.start_date);
-      const endDate = new Date(form.end_date);
-
-      if (endDate <= startDate) {
-        toast.error("A data/hora de fim tem de ser posterior à data/hora de início.");
-        return;
-      }
-    }
-
-    saveMutation.mutate({
-      data: form,
-      status,
-    });
+    submitting.current = true;
+    saveMutation.mutate({ data: form, status });
   };
 
   const toggleTargetSector = (sectorId) => {
@@ -361,9 +273,7 @@ export default function SurveyBuilder() {
 
     setForm({
       ...form,
-      target_sector_ids: current.includes(sectorId)
-        ? current.filter((selectedId) => selectedId !== sectorId)
-        : [...current, sectorId],
+      target_sector_ids: toggleTargetId(current, sectorId),
     });
   };
 
@@ -372,9 +282,7 @@ export default function SurveyBuilder() {
 
     setForm({
       ...form,
-      target_position_ids: current.includes(positionId)
-        ? current.filter((selectedId) => selectedId !== positionId)
-        : [...current, positionId],
+      target_position_ids: toggleTargetId(current, positionId),
     });
   };
 
@@ -383,16 +291,14 @@ export default function SurveyBuilder() {
 
     setForm({
       ...form,
-      target_user_ids: current.includes(userId)
-        ? current.filter((selectedId) => selectedId !== userId)
-        : [...current, userId],
+      target_user_ids: toggleTargetId(current, userId),
     });
   };
 
   return (
     <div className="max-w-4xl mx-auto space-y-6">
       <div className="flex items-center gap-3">
-        <Button variant="ghost" size="icon" onClick={() => navigate("/surveys")}>
+        <Button variant="ghost" size="icon" onClick={() => navigate("/surveys")} disabled={saveMutation.isPending}>
           <ArrowLeft className="w-5 h-5" />
         </Button>
 
@@ -403,6 +309,8 @@ export default function SurveyBuilder() {
         </div>
       </div>
 
+      {structureLocked && <p className="text-sm text-muted-foreground border rounded-lg p-3">Questionário já publicado ou com respostas: pode corrigir o texto e reorganizar as perguntas. Para alterar tipos, opções, escalas ou adicionar/remover perguntas, duplique o questionário.</p>}
+      <fieldset disabled={saveMutation.isPending} className="space-y-6">
       <Card>
         <CardContent className="p-6 space-y-4">
           <Input
@@ -442,6 +350,9 @@ export default function SurveyBuilder() {
               updateQuestion(index, updatedQuestion)
             }
             onRemove={() => removeQuestion(index)}
+            structureLocked={structureLocked}
+            onMoveUp={index > 0 ? () => reorderQuestion(index, index - 1) : undefined}
+            onMoveDown={index < form.questions.length - 1 ? () => reorderQuestion(index, index + 1) : undefined}
           />
         ))}
       </div>
@@ -449,6 +360,7 @@ export default function SurveyBuilder() {
       <Button
         variant="outline"
         onClick={addQuestion}
+        disabled={structureLocked}
         className="w-full h-12 border-dashed"
       >
         <Plus className="w-5 h-5 mr-2" />
@@ -526,7 +438,7 @@ export default function SurveyBuilder() {
                     className="flex items-center gap-2 text-sm cursor-pointer"
                   >
                     <Checkbox
-                      checked={form.target_sector_ids?.includes(sector.id)}
+                      checked={includesId(form.target_sector_ids, sector.id)}
                       onCheckedChange={() => toggleTargetSector(sector.id)}
                     />
                     {sector.name}
@@ -543,7 +455,7 @@ export default function SurveyBuilder() {
                     className="flex items-center gap-2 text-sm cursor-pointer"
                   >
                     <Checkbox
-                      checked={form.target_position_ids?.includes(position.id)}
+                      checked={includesId(form.target_position_ids, position.id)}
                       onCheckedChange={() => toggleTargetPosition(position.id)}
                     />
                     {position.name}
@@ -560,7 +472,7 @@ export default function SurveyBuilder() {
                     className="flex items-center gap-2 text-sm cursor-pointer"
                   >
                     <Checkbox
-                      checked={form.target_user_ids?.includes(selectedEmployee.id)}
+                      checked={includesId(form.target_user_ids, selectedEmployee.id)}
                       onCheckedChange={() => toggleTargetUser(selectedEmployee.id)}
                     />
                     {selectedEmployee.full_name || selectedEmployee.email}
@@ -572,29 +484,39 @@ export default function SurveyBuilder() {
         </CardContent>
       </Card>
 
+      </fieldset>
+      {canPublish && <div className="rounded-lg border border-amber-200 bg-amber-50 p-4 text-slate-800 grid gap-3 sm:grid-cols-[1fr_auto]" role="status" aria-live="polite">
+        <div className="space-y-1">
+          <p className="font-medium flex items-center gap-2"><Info className="h-4 w-4 text-amber-700" /> Envio automático de emails</p>
+          <p className="text-sm">O questionário fica disponível na data escolhida. O servidor envia as notificações em lotes e continua automaticamente quando houver quota, reservando 20 emails para operações essenciais.</p>
+          {recipientsPending || recipientsError ? <p className="text-sm">A estimativa depende da lista de destinatários.</p> : estimate && !estimate.future ? <>
+            <p className="text-sm font-medium">{recipientCount} destinatários com email · até {estimate.today} neste período · {estimate.pending} em espera (estimativa).</p>
+            {estimate.pending>0 && <p className="text-sm">Próxima renovação relevante: {formatSendTime(estimate.next)}. Os pendentes serão processados sem intervenção manual.</p>}
+            {estimate.expiresBeforeNext && <p className="text-sm font-medium text-amber-900">Atenção: o questionário termina antes da próxima renovação. Alguns destinatários podem não ser notificados; considere prolongar o prazo.</p>}
+          </> : <p className="text-sm">{estimate?.future ? "Publicação agendada: a capacidade será calculada quando o questionário abrir." : quotaQuery.isFetching ? "A consultar a capacidade atual..." : "Quota indisponível neste momento. O servidor aguardará até conseguir confirmar a capacidade."}</p>}
+        </div>
+        <div className="sm:border-l sm:border-amber-200 sm:pl-4 text-sm sm:max-w-60">
+          <p className="font-medium">Melhor horário sugerido</p>
+          <p className="mt-1 font-semibold">{estimate && !estimate.future ? estimate.suggested<=Date.now()+60000 ? "Publicar agora" : formatSendTime(estimate.suggested) : "Sem estimativa"}</p>
+          <p className="mt-1 text-slate-600">{estimate && !estimate.future && estimate.suggested>Date.now()+60000 ? "Sugestão opcional para aproximar os envios da renovação da quota (hora de Portugal continental)." : "Não precisa de voltar para enviar os restantes. A disponibilidade pode variar com outros envios."}</p>
+        </div>
+      </div>}
       <div className="flex flex-col sm:flex-row gap-3 justify-end pb-8">
-        <Button
-          variant="outline"
-          onClick={() => handleSave("draft")}
-          disabled={saveMutation.isPending}
-        >
-          {saveMutation.isPending && (
-            <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-          )}
-          <Save className="w-4 h-4 mr-2" />
-          Guardar Rascunho
-        </Button>
-
-        <Button
-          onClick={() => handleSave("active")}
-          disabled={!form.title || saveMutation.isPending}
-        >
-          {saveMutation.isPending && (
-            <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-          )}
-          <Send className="w-4 h-4 mr-2" />
-          Publicar
-        </Button>
+        {existingSurvey && existingSurvey.status !== "draft" ? (
+          <Button onClick={() => handleSave(existingSurvey.status)} disabled={saveMutation.isPending}>
+            {saveMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+            <Save className="w-4 h-4 mr-2" /> Guardar Alterações
+          </Button>
+        ) : <>
+          <Button variant="outline" onClick={() => handleSave("draft")} disabled={saveMutation.isPending}>
+            {saveMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+            <Save className="w-4 h-4 mr-2" /> Guardar Rascunho
+          </Button>
+          <Button onClick={() => handleSave("active")} disabled={!form.title || saveMutation.isPending}>
+            {saveMutation.isPending && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+            <Send className="w-4 h-4 mr-2" /> Publicar
+          </Button>
+        </>}
       </div>
     </div>
   );

@@ -1,3 +1,10 @@
+import { catalogQuery } from "@/lib/data-queries";
+import { canExportSurvey, formatResponseTimestamp } from "@/lib/survey-export";
+import { participation, questionStatistics } from "@/lib/report-statistics";
+import { deleteSurveyResponse, invalidateResponseViews } from "@/lib/response-cache";
+import { normalizeManualResponse, missingRecipients, fetchSurveyResponseRows } from "@/lib/manual-response";
+import { getSurveyRecipients, fetchRecipientEmployees } from "@/lib/survey-targeting";
+import { canViewSurveyResults, hasPermission } from "@/lib/permissions";
 import React, { useState, useMemo } from "react";
 import { useParams, useNavigate, useOutletContext } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
@@ -22,8 +29,6 @@ import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip,
   ResponsiveContainer, PieChart, Pie, Cell,
 } from "recharts";
-import { format } from "date-fns";
-import { pt } from "date-fns/locale";
 import ExportColumnsModal from "@/components/surveys/ExportColumnsModal";
 
 const COLORS = [
@@ -38,16 +43,12 @@ const COLORS = [
 export default function SurveyResults() {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { user, employee, hasPermission } = useOutletContext();
+  const { employee, permissions } = useOutletContext();
+  const canViewAllResponses = hasPermission(permissions, "view_responses");
   const [exportModalOpen, setExportModalOpen] = useState(false);
   const queryClient = useQueryClient();
 
-  const canViewAllResponses =
-    hasPermission?.("total") ||
-    hasPermission?.("view_all_results") ||
-    user?.role === "admin";
-
-  const { data: survey, isLoading: isLoadingSurvey } = useQuery({
+  const { data: survey, isLoading: isLoadingSurvey, isError: surveyError } = useQuery({
     queryKey: ["survey", id],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -61,138 +62,38 @@ export default function SurveyResults() {
     },
   });
 
-  const { data: responses = [], isLoading: isLoadingResponses } = useQuery({
+  const { data: rawResponses = [], isLoading: isLoadingResponses, isError: responsesError } = useQuery({
     queryKey: ["surveyResponses", id],
 
     queryFn: async () => {
-    // Respostas normais
-    const { data: normalResponses, error: normalError } = await supabase
-      .from("survey_responses")
-      .select(`
-        *,
-        employee:employees(
-          *,
-          sector:sectors(*),
-          employee_positions(
-            position:positions(*)
-          )
-        )
-      `)
-      .eq("survey_id", id);
-
-    if (normalError) throw normalError;
-
-    // Respostas manuais
-    const { data: manualResponses, error: manualError } = await supabase
-      .from("manual_survey_responses")
-      .select("*")
-      .eq("survey_id", id);
-
-    if (manualError) throw manualError;
-
-    const normal = (normalResponses || []).map((r) => ({
-      ...r,
-      is_manual: false,
-    }));
-
-    const manual = (manualResponses || []).map((r) => ({
-      ...r,
-      id: r.id,
-      is_manual: true,
-      employee: {
-        employee_number: r.employee_number,
-        full_name: r.employee_name,
-        email: "",
-        sector: null,
-        employee_positions: [],
-      },
-    }));
-
-    console.log("Normal Responses:", normalResponses);
-    console.log("Manual Responses:", manualResponses);
-    console.log("Normal:", normal);
-    console.log("Manual:", manual);
-
-      return [...normal, ...manual].sort((a, b) => {
-        const numA = Number(a.employee?.employee_number || 0);
-        const numB = Number(b.employee?.employee_number || 0);
-        return numA - numB;
-      });
+      const [normalResponses, manualResponses] = await Promise.all([
+        fetchSurveyResponseRows(supabase, "survey_responses", id, `*, employee:employees(*, sector:sectors(*), employee_positions(position:positions(*)))`),
+        fetchSurveyResponseRows(supabase, "manual_survey_responses", id, "*"),
+      ]);
+      const normal = normalResponses.map(r => ({...r,is_manual:false}));
+      const manual = manualResponses.map(r => ({...r,is_manual:true}));
+      return [...normal, ...manual];
     },
   });
 
-  const { data: sectors = [] } = useQuery({
-    queryKey: ["sectors"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("sectors")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: sectors = [], isPending: sectorsPending, isError: sectorsError } = useQuery({
+    ...catalogQuery(supabase, "sectors")
   });
 
-  const { data: positions = [] } = useQuery({
-    queryKey: ["positions"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("positions")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: positions = [], isPending: positionsPending, isError: positionsError } = useQuery({
+    ...catalogQuery(supabase, "positions")
   });
 
-  const { data: employees = [] } = useQuery({
-    queryKey: ["employees"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("employees")
-        .select(`
-          *,
-          employee_positions(
-            position_id
-          )
-        `);
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: employees = [], isPending: employeesPending, isError: employeesError } = useQuery({
+    queryKey: ["employees", "survey-recipients"],
+    queryFn: () => fetchRecipientEmployees(supabase),
   });
+
+  const responses = useMemo(() => rawResponses.map(r => r.is_manual ? normalizeManualResponse(r,sectors,positions) : r).sort((a,b) => String(a.employee?.employee_number ?? '').localeCompare(String(b.employee?.employee_number ?? ''), 'pt', {numeric:true})), [rawResponses,sectors,positions]);
 
   const deleteMutation = useMutation({
-    mutationFn: async (response) => {
-
-      if (response.is_manual) {
-
-        const { error } = await supabase
-          .from("manual_survey_responses")
-          .delete()
-          .eq("id", response.id);
-
-        if (error) throw error;
-
-      } else {
-
-        const { error } = await supabase
-          .from("survey_responses")
-          .delete()
-          .eq("id", response.id);
-
-        if (error) throw error;
-
-      }
-    },
-
-    onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["surveyResponses", id],
-      });
-    },
+    mutationFn: response => deleteSurveyResponse(supabase, id, response),
+    onSuccess: () => { invalidateResponseViews(queryClient, id); },
 
     onError: (error) => {
       alert(error.message);
@@ -202,60 +103,17 @@ export default function SurveyResults() {
 
   const visibleResponses = useMemo(() => {
 
-    console.log("responses:", responses);
-    console.log("canViewAllResponses:", canViewAllResponses);
-    console.log("employee:", employee);
-
-    if (canViewAllResponses) return responses;
-
-    if (hasPermission?.("view_own_results") && survey?.created_by_id === employee?.id) {
-      return responses;
-    }
-
-    return responses.filter((response) => response.employee_id === employee?.id);
-  }, [responses, canViewAllResponses, hasPermission, survey, employee]);
+    if (canViewSurveyResults(permissions, employee, survey)) return responses;
+    if (!employee?.id) return [];
+    return responses.filter((response) => response.employee_id === employee.id);
+  }, [responses, permissions, survey, employee]);
 
   const missingEmployees = useMemo(() => {
     if (!survey) return [];
 
-    let targetEmployees = employees;
+    const targetEmployees = getSurveyRecipients(employees, survey);
 
-    // Todos
-    if (survey.target_type === "all") {
-      targetEmployees = employees;
-    }
-
-    // Apenas setores
-    else if (survey.target_type === "sector") {
-      targetEmployees = employees.filter((emp) =>
-        survey.target_sector_ids?.includes(emp.sector_id)
-      );
-    }
-
-    // Apenas cargos
-    else if (survey.target_type === "position") {
-      targetEmployees = employees.filter((emp) =>
-        emp.employee_positions?.some((p) =>
-          survey.target_position_ids?.includes(p.position_id)
-        )
-      );
-    }
-
-    // Apenas utilizadores específicos
-    else if (survey.target_type === "specific") {
-      targetEmployees = employees.filter((emp) =>
-        survey.target_user_ids?.includes(emp.id)
-      );
-    }
-
-    // IDs de quem já respondeu
-    const respondedIds = new Set(
-      responses.map((r) => r.employee_id)
-    );
-
-    // Ficam apenas os que deviam responder e ainda não responderam
-    return targetEmployees
-      .filter((emp) => !respondedIds.has(emp.id))
+    return missingRecipients(targetEmployees, responses)
       .sort((a, b) =>
         Number(a.employee_number || 0) - Number(b.employee_number || 0)
       );
@@ -269,91 +127,20 @@ export default function SurveyResults() {
     return String(value);
   };
 
-  const getChartData = (question) => {
-    const counts = {};
+  const surveyParticipation = useMemo(() => participation(getSurveyRecipients(employees,survey),visibleResponses),[employees,survey,visibleResponses]);
 
-    visibleResponses.forEach((response) => {
-      const value = response.answers?.[question.id];
+  const canExport = canExportSurvey(permissions, employee, survey);
 
-      if (!value) return;
-
-      const values = Array.isArray(value) ? value : [value];
-
-      values.forEach((item) => {
-        counts[item] = (counts[item] || 0) + 1;
-      });
-    });
-
-    return Object.entries(counts).map(([name, value]) => ({ name, value }));
-  };
-
-  const exportResponses = () => {
-    if (!survey || visibleResponses.length === 0) return;
-
-    const headers = [
-      "Nº Funcionário",
-      "Nome Completo",
-      "Email",
-      "Setor",
-      "Cargo(s)",
-      "Data/Hora",
-      ...(survey.questions || []).map((question) => question.title),
-    ];
-
-    const rows = visibleResponses.map((response) => {
-      const emp = response.employee;
-      const positionNames =
-        emp?.employee_positions
-          ?.map((ep) => ep.position?.name)
-          .filter(Boolean)
-          .join(", ") || "";
-
-      return [
-        emp?.employee_number || "",
-        emp?.full_name || "",
-        emp?.email || "",
-        emp?.sector?.name || "",
-        positionNames,
-        response.updated_at || response.created_at
-          ? format(
-              new Date(response.updated_at || response.created_at),
-              "dd/MM/yyyy HH:mm",
-              { locale: pt }
-            )
-          : "",
-        ...(survey.questions || []).map((question) =>
-          getAnswerValue(response, question.id)
-        ),
-      ];
-    });
-
-    const csvContent = [headers, ...rows]
-      .map((row) =>
-        row
-          .map((cell) => `"${String(cell).replaceAll('"', '""')}"`)
-          .join(";")
-      )
-      .join("\n");
-
-    const blob = new Blob(["\ufeff" + csvContent], {
-      type: "text/csv;charset=utf-8;",
-    });
-
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `${survey.title || "questionario"}-respostas.csv`;
-    link.click();
-    URL.revokeObjectURL(url);
-  };
-
-  if (isLoadingSurvey || !survey) {
+  if (surveyError || responsesError || employeesError || sectorsError || positionsError) return <p role="alert" className="text-destructive">Não foi possível carregar todos os dados dos resultados. Atualize a página.</p>;
+  if (isLoadingSurvey || isLoadingResponses || employeesPending || sectorsPending || positionsPending) {
     return (
       <div className="flex items-center justify-center py-20">
         <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
       </div>
     );
   }
+
+  if (!survey) return <p role="alert" className="text-destructive">Questionário não encontrado.</p>;
 
   return (
   <div className="max-w-5xl mx-auto space-y-6">
@@ -389,17 +176,26 @@ export default function SurveyResults() {
           </Button>
         )}
 
-        <Button
+        {canExport && <Button
           variant="outline"
           onClick={() => setExportModalOpen(true)}
           disabled={visibleResponses.length === 0}
         >
           <Download className="w-4 h-4 mr-2" />
           Exportar Excel/CSV
-        </Button>
+        </Button>}
       </div>
     </div>
 
+      {canViewSurveyResults(permissions, employee, survey) && <Card className="p-4 space-y-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+          <div><p className="text-xs text-muted-foreground">Destinatários atuais</p><p className="text-xl font-bold">{surveyParticipation.eligible}</p></div>
+          <div><p className="text-xs text-muted-foreground">Destinatários que responderam</p><p className="text-xl font-bold">{surveyParticipation.answered}</p></div>
+          <div><p className="text-xs text-muted-foreground">Por responder</p><p className="text-xl font-bold">{surveyParticipation.pending}</p></div>
+          <div><p className="text-xs text-muted-foreground">Participação</p><p className="text-xl font-bold">{surveyParticipation.rate === null ? "—" : `${surveyParticipation.rate.toLocaleString("pt-PT",{maximumFractionDigits:1})}%`}</p></div>
+        </div>
+        <p className="text-xs text-muted-foreground">As respostas manuais associadas contam para a participação. Respostas sem associação ou de funcionários fora dos destinatários atuais contam apenas para o total de registos.</p>
+      </Card>}
       <Tabs defaultValue="summary">
         <TabsList>
           <TabsTrigger value="summary">
@@ -425,7 +221,7 @@ export default function SurveyResults() {
             </div>
           ) : (
             survey.questions?.map((question, index) => {
-              const chartData = getChartData(question);
+              const {data:chartData,answered} = questionStatistics(question,visibleResponses);
               const isChoiceBased = [
                 "multiple_choice",
                 "checkbox",
@@ -447,19 +243,19 @@ export default function SurveyResults() {
                     </CardTitle>
 
                     <p className="text-xs text-muted-foreground">
-                      {visibleResponses.length} resposta{visibleResponses.length !== 1 ? "s" : ""}
+                      {answered} de {visibleResponses.length} respostas preenchidas
                     </p>
                   </CardHeader>
 
                   <CardContent>
                     {isChoiceBased && chartData.length > 0 ? (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      <div className={`grid grid-cols-1 gap-4 ${question.type === "checkbox" ? "" : "md:grid-cols-2"}`}>
                         <ResponsiveContainer width="100%" height={200}>
                           <BarChart data={chartData}>
                             <CartesianGrid strokeDasharray="3 3" stroke="hsl(var(--border))" />
                             <XAxis dataKey="name" tick={{ fontSize: 12 }} />
-                            <YAxis tick={{ fontSize: 12 }} />
-                            <Tooltip />
+                            <YAxis allowDecimals={false} tick={{ fontSize: 12 }} />
+                            <Tooltip formatter={(v,n,item)=>[`${v} (${item.payload.percent}% dos respondentes da pergunta)`, "Respostas"]} />
                             <Bar
                               dataKey="value"
                               fill="hsl(225, 73%, 57%)"
@@ -468,7 +264,7 @@ export default function SurveyResults() {
                           </BarChart>
                         </ResponsiveContainer>
 
-                        <ResponsiveContainer width="100%" height={200}>
+                        {question.type !== "checkbox" && <ResponsiveContainer width="100%" height={200}>
                           <PieChart>
                             <Pie
                               data={chartData}
@@ -487,7 +283,8 @@ export default function SurveyResults() {
                             </Pie>
                             <Tooltip />
                           </PieChart>
-                        </ResponsiveContainer>
+                        </ResponsiveContainer>}
+                        {question.type === "checkbox" && <p className="text-xs text-muted-foreground">Seleção múltipla: cada opção é contabilizada por respondente; a soma das percentagens pode ultrapassar 100%.</p>}
                       </div>
                     ) : (
                       <div className="space-y-2 max-h-60 overflow-y-auto">
@@ -497,13 +294,13 @@ export default function SurveyResults() {
                           if (!value) return null;
 
                           return (
-                            <div key={response.id} className="p-3 bg-muted/50 rounded-lg text-sm">
+                            <div key={`${response.is_manual ? "manual" : "digital"}-${response.id}`} className="p-3 bg-muted/50 rounded-lg text-sm">
                               {value}
                             </div>
                           );
                         })}
 
-                        {visibleResponses.length === 0 && (
+                        {answered === 0 && (
                           <p className="text-sm text-muted-foreground">
                             Ainda não existem respostas.
                           </p>
@@ -550,13 +347,14 @@ export default function SurveyResults() {
                         .join(", ") || "—";
 
                     return (
-                      <TableRow key={response.id}>
+                      <TableRow key={`${response.is_manual ? "manual" : "digital"}-${response.id}`}>
                         <TableCell className="font-mono text-sm">
                           {emp?.employee_number || "—"}
                         </TableCell>
 
                         <TableCell className="font-medium whitespace-nowrap">
                           {emp?.full_name || "Anónimo"}
+                          {response.is_manual && <Badge variant="outline" className="ml-2">{response.employee_id == null ? "Manual · por associar" : "Manual"}</Badge>}
                         </TableCell>
 
                         <TableCell className="hidden md:table-cell text-muted-foreground text-sm whitespace-nowrap">
@@ -572,19 +370,13 @@ export default function SurveyResults() {
                         </TableCell>
 
                         <TableCell className="whitespace-nowrap text-xs">
-                          {response.updated_at || response.created_at
-                            ? format(
-                                new Date(response.updated_at || response.created_at),
-                                "dd/MM/yyyy HH:mm",
-                                { locale: pt }
-                              )
-                            : "—"}
+                          {formatResponseTimestamp(response) || "—"}
                         </TableCell>
 
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-2">
 
-                            {response.is_manual && (
+                            {response.is_manual && canViewAllResponses && (
                               <Button
                                 variant="outline"
                                 size="sm"
@@ -671,7 +463,7 @@ export default function SurveyResults() {
                   ) : (
                     <TableRow>
                       <TableCell colSpan={3} className="text-center py-8">
-                        Todos os funcionários responderam.
+                        {surveyParticipation.eligible === 0 ? "Não existem destinatários atuais." : "Todos os destinatários atuais responderam."}
                       </TableCell>
                     </TableRow>
                   )}
@@ -682,15 +474,15 @@ export default function SurveyResults() {
         </TabsContent>
       </Tabs>
 
-      <ExportColumnsModal
+      {canExport && <ExportColumnsModal
         open={exportModalOpen}
         onClose={() => setExportModalOpen(false)}
         survey={survey}
         responses={visibleResponses}
-        users={visibleResponses.map((response) => response.employee).filter(Boolean)}
-        sectors={sectors}
-        positions={positions}
-      />
+        recipients={getSurveyRecipients(employees, survey)}
+        employee={employee}
+        permissions={permissions}
+      />}
     </div>
   );
 }

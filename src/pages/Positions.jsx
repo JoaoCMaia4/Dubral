@@ -1,3 +1,4 @@
+import { fetchOrderedRows, invalidateCatalogViews } from "@/lib/data-queries";
 import React, { useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -13,9 +14,11 @@ import {
 } from "@/components/ui/dialog";
 import { Plus, Pencil, Trash2, Shield, Loader2 } from "lucide-react";
 import { toast } from "sonner";
+import { useAuth } from "@/lib/AuthContext";
 
 export default function Positions() {
   const queryClient = useQueryClient();
+  const { refreshUser } = useAuth();
   const [dialogOpen, setDialogOpen] = useState(false);
   const [editing, setEditing] = useState(null);
   const [form, setForm] = useState({
@@ -25,34 +28,13 @@ export default function Positions() {
   });
 
   const { data: positionsList = [], isLoading } = useQuery({
-    queryKey: ["positions"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("positions")
-        .select(`
-          *,
-          position_permissions(
-            permission:permissions(*)
-          )
-        `)
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+    queryKey: ["positions", "with-permissions"],
+    queryFn: () => fetchOrderedRows(supabase, "positions", "*,position_permissions(permission:permissions(*))"),
   });
 
   const { data: permissionsList = [] } = useQuery({
     queryKey: ["permissions"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("permissions")
-        .select("*")
-        .order("label", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+    queryFn: () => fetchOrderedRows(supabase, "permissions", "*", "label"),
   });
 
   const createMutation = useMutation({
@@ -84,7 +66,8 @@ export default function Positions() {
       return position;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["positions"] });
+      void invalidateCatalogViews(queryClient, "positions");
+      void refreshUser();
       setDialogOpen(false);
       setForm({ name: "", description: "", permissions: [] });
       toast.success("Cargo criado com sucesso.");
@@ -128,7 +111,8 @@ export default function Positions() {
       }
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["positions"] });
+      void invalidateCatalogViews(queryClient, "positions");
+      void refreshUser();
       setDialogOpen(false);
       setEditing(null);
       setForm({ name: "", description: "", permissions: [] });
@@ -157,7 +141,8 @@ export default function Positions() {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["positions"] });
+      void invalidateCatalogViews(queryClient, "positions");
+      void refreshUser();
       toast.success("Cargo eliminado.");
     },
     onError: (err) => {

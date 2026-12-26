@@ -1,3 +1,4 @@
+import { fetchOrderedRows, invalidateCatalogViews } from "@/lib/data-queries";
 import React, { useState } from "react";
 import { supabase } from "@/lib/supabaseClient";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -19,16 +20,8 @@ export default function Sectors() {
   const [form, setForm] = useState({ name: "", description: "" });
 
   const { data: sectors = [], isLoading } = useQuery({
-    queryKey: ["sectors"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("sectors")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+    queryKey: ["sectors", "directory"],
+    queryFn: () => fetchOrderedRows(supabase, "sectors", "*"),
   });
 
   const createMutation = useMutation({
@@ -43,7 +36,7 @@ export default function Sectors() {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["sectors"] });
+      void invalidateCatalogViews(queryClient, "sectors");
       setDialogOpen(false);
       setForm({ name: "", description: "" });
       toast.success("Setor criado com sucesso.");
@@ -67,7 +60,7 @@ export default function Sectors() {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["sectors"] });
+      void invalidateCatalogViews(queryClient, "sectors");
       setDialogOpen(false);
       setEditing(null);
       setForm({ name: "", description: "" });
@@ -89,7 +82,7 @@ export default function Sectors() {
       if (error) throw error;
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["sectors"] });
+      void invalidateCatalogViews(queryClient, "sectors");
       toast.success("Setor eliminado.");
     },
     onError: (err) => {

@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from "react";
 import { useOutletContext } from "react-router-dom";
+import { useAuth } from "@/lib/AuthContext";
+import { MIN_PASSWORD_LENGTH, normalizeEmail, validEmail, passwordError, saveAccountEmail } from "@/lib/auth-flow";
 import { supabase } from "@/lib/supabaseClient";
-import { useQuery } from "@tanstack/react-query";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -11,9 +12,10 @@ import { UserCircle, Lock, Loader2, Save, Eye, EyeOff } from "lucide-react";
 import { toast } from "sonner";
 
 export default function Profile() {
-  const { user, employee, positions = [] } = useOutletContext();
+  const { user, employee } = useOutletContext();
+  const { authUser, refreshUser } = useAuth();
 
-  const [email, setEmail] = useState(user?.email || employee?.email || "");
+  const [email, setEmail] = useState(authUser?.email || employee?.email || "");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showNew, setShowNew] = useState(false);
@@ -22,34 +24,12 @@ export default function Profile() {
   const [savingPassword, setSavingPassword] = useState(false);
 
   useEffect(() => {
-    setEmail(user?.email || employee?.email || "");
-  }, [user?.email, employee?.email]);
+    setEmail(authUser?.email || employee?.email || "");
+  }, [authUser?.email, employee?.email]);
 
-  const { data: sectors = [] } = useQuery({
-    queryKey: ["sectors"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("sectors")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
-    initialData: [],
-  });
-
-  const employeePositionIds =
-    employee?.position_ids ||
-    user?.position_ids ||
-    employee?.employee_positions?.map((item) => item.position_id || item.position?.id) ||
-    [];
-
-  const userPositions =
-    positions?.filter((position) => employeePositionIds?.includes(position.id)) || [];
-
-  const sectorId = employee?.sector_id || user?.sector_id;
-  const userSector = sectors.find((sector) => sector.id === sectorId);
+  const userPositions = [...new Map((employee?.employee_positions ?? [])
+    .map(item => item.position).filter(Boolean).map(position => [String(position.id), position])).values()];
+  const userSector = employee?.sector;
 
   const displayName =
     employee?.full_name ||
@@ -63,69 +43,37 @@ export default function Profile() {
     "—";
 
   const handleSaveEmail = async () => {
-    const cleanEmail = email.trim().toLowerCase();
-
-    if (!cleanEmail) {
-      toast.error("Introduza um email válido.");
-      return;
-    }
-
+    if (savingEmail) return;
+    const cleanEmail = normalizeEmail(email);
+    if (!validEmail(cleanEmail)) { toast.error("Introduza um email válido."); return; }
     setSavingEmail(true);
-
     try {
-      const { error: authError } = await supabase.auth.updateUser({
-        email: cleanEmail,
-      });
-
-      if (authError) throw authError;
-
-      if (employee?.id) {
-        const { error: employeeError } = await supabase
-          .from("employees")
-          .update({ email: cleanEmail })
-          .eq("id", employee.id);
-
-        if (employeeError) throw employeeError;
+      const result = await saveAccountEmail(supabase, employee, cleanEmail);
+      if (result === "pending") {
+        toast.info("Confirme a alteração pelos links recebidos. Depois, volte ao perfil e guarde o email para sincronizar o registo de funcionário.");
+      } else if (result === "sync_failed") {
+        toast.error("O email de acesso está confirmado, mas não foi possível atualizar o registo de funcionário. Tente novamente ou contacte o administrador.");
+      } else {
+        toast.success("Email atualizado.");
+        void refreshUser();
       }
-
-      toast.success("Email atualizado. Pode ser necessário confirmar o novo email.");
-    } catch (error) {
-      console.error(error);
-      toast.error(error.message || "Erro ao atualizar email.");
-    } finally {
-      setSavingEmail(false);
-    }
+    } catch { toast.error("Não foi possível atualizar o email. Tente novamente ou contacte o administrador."); }
+    finally { setSavingEmail(false); }
   };
 
   const handleSavePassword = async () => {
-    if (newPassword !== confirmPassword) {
-      toast.error("As palavras-passe não coincidem.");
-      return;
-    }
-
-    if (newPassword.length < 8) {
-      toast.error("A palavra-passe deve ter pelo menos 8 caracteres.");
-      return;
-    }
-
+    if (savingPassword) return;
+    const validation = passwordError(newPassword, confirmPassword);
+    if (validation) { toast.error(validation); return; }
     setSavingPassword(true);
-
     try {
-      const { error } = await supabase.auth.updateUser({
-        password: newPassword,
-      });
-
+      const { error } = await supabase.auth.updateUser({ password: newPassword });
       if (error) throw error;
-
       toast.success("Palavra-passe alterada com sucesso.");
       setNewPassword("");
       setConfirmPassword("");
-    } catch (error) {
-      console.error(error);
-      toast.error(error.message || "Erro ao alterar palavra-passe.");
-    } finally {
-      setSavingPassword(false);
-    }
+    } catch { toast.error("Não foi possível alterar a palavra-passe. Verifique os requisitos de segurança e tente novamente."); }
+    finally { setSavingPassword(false); }
   };
 
   return (
@@ -147,7 +95,7 @@ export default function Profile() {
             <div>
               <CardTitle>{displayName}</CardTitle>
               <p className="text-sm text-muted-foreground">
-                {user?.email || employee?.email}
+                {authUser?.email || employee?.email}
               </p>
             </div>
           </div>
@@ -229,7 +177,7 @@ export default function Profile() {
             </div>
 
             <p className="text-xs text-muted-foreground">
-              O Supabase pode pedir confirmação por email antes da alteração ficar ativa.
+              O novo email só é registado nos dados de funcionário após confirmação. Se receber links de confirmação, volte ao perfil e guarde o email depois de os confirmar.
             </p>
           </div>
         </CardContent>
@@ -250,6 +198,8 @@ export default function Profile() {
             <div className="relative">
               <Input
                 type={showNew ? "text" : "password"}
+                autoComplete="new-password"
+                minLength={MIN_PASSWORD_LENGTH}
                 value={newPassword}
                 onChange={(event) => setNewPassword(event.target.value)}
                 placeholder="Mínimo 8 caracteres"
@@ -276,6 +226,8 @@ export default function Profile() {
             <div className="relative">
               <Input
                 type={showConfirm ? "text" : "password"}
+                autoComplete="new-password"
+                minLength={MIN_PASSWORD_LENGTH}
                 value={confirmPassword}
                 onChange={(event) => setConfirmPassword(event.target.value)}
                 placeholder="Repita a palavra-passe"

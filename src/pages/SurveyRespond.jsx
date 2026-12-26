@@ -1,4 +1,10 @@
-import React, { useState, useEffect } from "react";
+import { invalidateResponseViews } from "@/lib/response-cache";
+import { fetchOwnResponseStatuses } from "@/lib/manual-response";
+import { saveDigitalResponse, validateResponse } from "@/lib/survey-response";
+import { scaleValues } from "@/lib/survey-builder";
+import { canAnswerSurvey } from "@/lib/route-access";
+import { AccessDenied } from "@/components/RouteAccess";
+import React, { useState, useEffect, useRef } from "react";
 import { useParams, useNavigate, useOutletContext } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -17,16 +23,23 @@ import { format } from "date-fns";
 import { pt } from "date-fns/locale";
 import { toast } from "sonner";
 
-export default function SurveyRespond() {
+export default function SurveyRespond({ historyOnly = false }) {
   const { id } = useParams();
   const navigate = useNavigate();
-  const { employee } = useOutletContext();
+  const { employee, permissions } = useOutletContext();
   const queryClient = useQueryClient();
 
   const [answers, setAnswers] = useState({});
   const [isEditing, setIsEditing] = useState(false);
+  const [clock, setClock] = useState(Date.now);
+  const submitting = useRef(false);
+  const editingId = useRef(null);
+  useEffect(() => {
+    const timer = setInterval(() => setClock(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, []);
 
-  const { data: survey, isLoading: isLoadingSurvey } = useQuery({
+  const { data: survey, isLoading: isLoadingSurvey, isError: surveyError, refetch: refetchSurvey } = useQuery({
     queryKey: ["survey", id],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -40,7 +53,7 @@ export default function SurveyRespond() {
     },
   });
 
-  const { data: existingResponse } = useQuery({
+  const { data: existingResponse, isPending: responsePending, isError: responseError, refetch: refetchResponse } = useQuery({
     queryKey: ["myResponse", id, employee?.id],
     queryFn: async () => {
       if (!employee?.id) return null;
@@ -58,100 +71,49 @@ export default function SurveyRespond() {
     enabled: !!employee?.id,
   });
 
+  const {data: statuses = [], isPending: statusesPending, isError: statusesError, refetch: refetchStatuses} = useQuery({queryKey:["myResponses",employee?.id], queryFn:()=>fetchOwnResponseStatuses(supabase),enabled:!!employee?.id});
+  const manualResponded = statuses.some(r=>String(r.survey_id)===String(id) && r.is_manual);
   const alreadyResponded = !!existingResponse;
 
-  const now = new Date();
+  const now = new Date(clock);
   const isExpired = survey?.end_date && new Date(survey.end_date) < now;
   const isNotStarted = survey?.start_date && new Date(survey.start_date) > now;
   const isArchived = survey?.status === "archived";
 
-  const canRespond =
-    survey?.status === "active" &&
-    !isExpired &&
-    !isNotStarted;
+  const canRespond = !statusesPending && !statusesError && !manualResponded && !historyOnly && canAnswerSurvey(permissions, employee, survey, clock);
 
-  useEffect(() => {
-    if (isEditing && existingResponse?.answers) {
-      setAnswers(existingResponse.answers || {});
-    }
-  }, [isEditing, existingResponse]);
-
+  const validation = validateResponse(survey?.questions, answers);
   const submitMutation = useMutation({
-    mutationFn: async () => {
-      if (!employee?.id) {
-        throw new Error("Funcionário não encontrado.");
-      }
-
-      if (existingResponse) {
-        const { error } = await supabase
-          .from("survey_responses")
-          .update({
-            answers,
-            updated_at: new Date().toISOString(),
-          })
-          .eq("id", existingResponse.id);
-
-        if (error) throw error;
-        return;
-      }
-
-      const { error } = await supabase
-        .from("survey_responses")
-        .insert({
-          survey_id: id,
-          employee_id: employee.id,
-          answers,
-        });
-
-      if (error) throw error;
-
-      const { error: countError } = await supabase
-        .from("surveys")
-        .update({
-          response_count: (survey?.response_count || 0) + 1,
-        })
-        .eq("id", id);
-
-      if (countError) throw countError;
-    },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ["surveys"] });
-      queryClient.invalidateQueries({ queryKey: ["myResponses"] });
-      queryClient.invalidateQueries({ queryKey: ["myResponse", id, employee?.id] });
-
-      toast.success(
-        existingResponse
-          ? "Resposta atualizada com sucesso!"
-          : "Resposta enviada com sucesso!"
-      );
-
+    mutationFn: payload => saveDigitalResponse(supabase, payload),
+    onSuccess: ({ updated }) => {
+      invalidateResponseViews(queryClient, id);
+      toast.success(updated ? "Resposta atualizada com sucesso!" : "Resposta enviada com sucesso!");
       navigate("/surveys");
     },
     onError: (err) => {
-      console.error(err);
       toast.error(err.message || "Erro ao enviar resposta.");
     },
+    onSettled: () => { submitting.current = false; },
   });
 
+  const submit = () => {
+    if (submitting.current || !canRespond || !validation.valid || responsePending || responseError) return;
+    submitting.current = true;
+    submitMutation.mutate({ surveyId: id, employeeId: employee?.id, authUserId: employee?.auth_user_id, answers, editing: isEditing, expectedResponseId: editingId.current });
+  };
   const setAnswer = (questionId, value) => {
-    setAnswers({
-      ...answers,
-      [questionId]: value,
+    if (submitting.current) return;
+    setAnswers(previous => ({ ...previous, [questionId]: value }));
+  };
+  const toggleCheckbox = (questionId, option) => {
+    if (submitting.current) return;
+    setAnswers(previous => {
+      const current = Array.isArray(previous[questionId]) ? previous[questionId] : [];
+      return { ...previous, [questionId]: current.includes(option) ? current.filter(item => item !== option) : [...current, option] };
     });
   };
 
-  const toggleCheckbox = (questionId, option) => {
-    const current = answers[questionId] || [];
-
-    setAnswer(
-      questionId,
-      current.includes(option)
-        ? current.filter((item) => item !== option)
-        : [...current, option]
-    );
-  };
-
-  if (isLoadingSurvey || !survey) {
+  if (isLoadingSurvey) {
     return (
       <div className="flex items-center justify-center py-20">
         <Loader2 className="w-6 h-6 animate-spin text-muted-foreground" />
@@ -159,7 +121,16 @@ export default function SurveyRespond() {
     );
   }
 
-  if (alreadyResponded && !isEditing) {
+  if (surveyError) return <AccessDenied failed onRetry={refetchSurvey} />;
+  if (!survey) return <AccessDenied />;
+  if (responsePending) return <div role="status" className="flex justify-center py-20"><Loader2 className="w-6 h-6 animate-spin" /></div>;
+  if (responseError) return <AccessDenied failed onRetry={refetchResponse} />;
+  if (statusesPending) return <div role="status" className="flex justify-center py-20"><Loader2 className="w-6 h-6 animate-spin" /></div>;
+  if (statusesError) return <AccessDenied failed onRetry={refetchStatuses} />;
+  if (manualResponded) return <Card><CardHeader><CardTitle>Resposta em papel registada</CardTitle></CardHeader><CardContent className="space-y-4"><p>Já foi registada uma resposta manual em seu nome. Contacte o gestor do questionário se precisar de a corrigir.</p><Button variant="outline" onClick={()=>navigate('/surveys')}>Voltar aos questionários</Button></CardContent></Card>;
+  if (historyOnly && !alreadyResponded) return <AccessDenied />;
+
+  if (alreadyResponded && (!isEditing || !canRespond)) {
     const previousAnswers = existingResponse.answers || {};
 
     return (
@@ -211,7 +182,7 @@ export default function SurveyRespond() {
                     </p>
 
                     <p className="text-sm">
-                      {Array.isArray(value) ? value.join(", ") : value || "—"}
+                      {Array.isArray(value) ? (value.join(", ") || "—") : (value == null || value === "" ? "—" : String(value))}
                     </p>
                   </div>
                 </div>
@@ -220,7 +191,7 @@ export default function SurveyRespond() {
 
             {canRespond && !isArchived && (
               <Button
-                onClick={() => setIsEditing(true)}
+                onClick={() => { editingId.current = existingResponse.id; setAnswers(existingResponse.answers || {}); setIsEditing(true); }}
                 variant="outline"
                 className="w-full"
               >
@@ -277,16 +248,7 @@ export default function SurveyRespond() {
     );
   }
 
-  const allRequiredAnswered = survey.questions
-    ?.filter((question) => question.required)
-    .every((question) => {
-      const value = answers[question.id];
-      return (
-        value !== undefined &&
-        value !== "" &&
-        (!Array.isArray(value) || value.length > 0)
-      );
-    });
+  if (!canRespond) return <AccessDenied />;
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
@@ -345,7 +307,7 @@ export default function SurveyRespond() {
 
             {question.type === "short_text" && (
               <Input
-                value={answers[question.id] || ""}
+                value={answers[question.id] ?? ""}
                 onChange={(e) => setAnswer(question.id, e.target.value)}
                 placeholder="A sua resposta"
               />
@@ -353,7 +315,7 @@ export default function SurveyRespond() {
 
             {question.type === "long_text" && (
               <Textarea
-                value={answers[question.id] || ""}
+                value={answers[question.id] ?? ""}
                 onChange={(e) => setAnswer(question.id, e.target.value)}
                 placeholder="A sua resposta"
                 rows={4}
@@ -363,7 +325,7 @@ export default function SurveyRespond() {
             {question.type === "multiple_choice" && (
               <div>
                 <RadioGroup
-                  value={answers[question.id] || ""}
+                  value={answers[question.id] ?? ""}
                   onValueChange={(value) => setAnswer(question.id, value)}
                 >
                   {question.options?.map((option, optionIndex) => (
@@ -396,7 +358,7 @@ export default function SurveyRespond() {
                     className="flex items-center gap-3 py-1 cursor-pointer"
                   >
                     <Checkbox
-                      checked={(answers[question.id] || []).includes(option)}
+                      checked={Array.isArray(answers[question.id]) && answers[question.id].includes(option)}
                       onCheckedChange={() => toggleCheckbox(question.id, option)}
                     />
                     <span className="text-sm">{option}</span>
@@ -407,7 +369,7 @@ export default function SurveyRespond() {
 
             {question.type === "dropdown" && (
               <Select
-                value={answers[question.id] || ""}
+                value={answers[question.id] ?? ""}
                 onValueChange={(value) => setAnswer(question.id, value)}
               >
                 <SelectTrigger>
@@ -426,16 +388,14 @@ export default function SurveyRespond() {
 
             {question.type === "scale" && (
               <div className="flex items-center gap-2 flex-wrap">
-                {Array.from(
-                  { length: (question.max_value || 5) - (question.min_value || 1) + 1 },
-                  (_, i) => (question.min_value || 1) + i
-                ).map((number) => (
+                {scaleValues(question).length === 0 && <p className="text-sm text-destructive">Escala inválida. Contacte o gestor do questionário.</p>}
+                {scaleValues(question).map((number) => (
                   <button
                     key={number}
                     type="button"
                     onClick={() => setAnswer(question.id, String(number))}
                     className={`w-10 h-10 rounded-lg border text-sm font-medium transition-colors ${
-                      answers[question.id] === String(number)
+                      String(answers[question.id]) === String(number)
                         ? "bg-primary text-primary-foreground border-primary"
                         : "hover:bg-accent"
                     }`}
@@ -448,7 +408,7 @@ export default function SurveyRespond() {
 
             {question.type === "yes_no" && (
               <RadioGroup
-                value={answers[question.id] || ""}
+                value={answers[question.id] ?? ""}
                 onValueChange={(value) => setAnswer(question.id, value)}
               >
                 <div className="flex items-center gap-3 py-1">
@@ -470,7 +430,7 @@ export default function SurveyRespond() {
             {question.type === "date" && (
               <Input
                 type="date"
-                value={answers[question.id] || ""}
+                value={answers[question.id] ?? ""}
                 onChange={(e) => setAnswer(question.id, e.target.value)}
               />
             )}
@@ -478,14 +438,16 @@ export default function SurveyRespond() {
             {question.type === "time" && (
               <Input
                 type="time"
-                value={answers[question.id] || ""}
+                value={answers[question.id] ?? ""}
                 onChange={(e) => setAnswer(question.id, e.target.value)}
               />
             )}
+            {validation.errors[question.id] && <p className="text-xs text-destructive" role="status">{validation.errors[question.id]}</p>}
           </CardContent>
         </Card>
       ))}
 
+      {!validation.valid && !Object.keys(validation.errors).length && <p role="alert" className="text-sm text-destructive">{validation.message}</p>}
       <div className="flex justify-between items-center pb-8">
         <p className="text-xs text-muted-foreground">
           {isEditing
@@ -497,7 +459,9 @@ export default function SurveyRespond() {
           {isEditing && (
             <Button
               variant="outline"
+              disabled={submitMutation.isPending}
               onClick={() => {
+                editingId.current = null;
                 setIsEditing(false);
                 setAnswers({});
               }}
@@ -507,8 +471,8 @@ export default function SurveyRespond() {
           )}
 
           <Button
-            onClick={() => submitMutation.mutate()}
-            disabled={!allRequiredAnswered || submitMutation.isPending}
+            onClick={submit}
+            disabled={!canRespond || !validation.valid || submitMutation.isPending}
             size="lg"
           >
             {submitMutation.isPending ? (

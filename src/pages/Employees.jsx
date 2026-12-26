@@ -1,3 +1,6 @@
+import { canEditEmployeeRecord, canChangeEmployeeRole, finishEmployeeCreation } from "@/lib/employee-write";
+import { useAuth } from "@/lib/AuthContext";
+import { catalogQuery, employeeDirectoryQuery } from "@/lib/data-queries";
 import React, { useState } from "react";
 import { useOutletContext, Navigate } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
@@ -30,6 +33,7 @@ import { toast } from "sonner";
 export default function Employees() {
   const { user, hasPermission } = useOutletContext();
   const queryClient = useQueryClient();
+  const { refreshUser } = useAuth();
 
   const [search, setSearch] = useState("");
   const [filterSector, setFilterSector] = useState("all");
@@ -39,55 +43,18 @@ export default function Employees() {
   const [form, setForm] = useState({});
   const [deleteTarget, setDeleteTarget] = useState(null);
 
-  const canManage =
-    user &&
-    (user.role === "admin" ||
-      hasPermission?.("total") ||
-      hasPermission?.("manage_employees"));
+  const canManage = hasPermission("manage_employees");
 
-  const { data: employees = [], isLoading } = useQuery({
-    queryKey: ["employees"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("employees")
-        .select(`
-          *,
-          sector:sectors(*),
-          employee_positions(
-            position:positions(*)
-          )
-        `)
-        .order("employee_number", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+  const { data: employees = [], isLoading, isError: employeesError, refetch: refetchEmployees } = useQuery({
+    ...employeeDirectoryQuery(supabase),
   });
 
   const { data: sectors = [] } = useQuery({
-    queryKey: ["sectors"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("sectors")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+    ...catalogQuery(supabase, "sectors"),
   });
 
   const { data: positions = [] } = useQuery({
-    queryKey: ["positions"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("positions")
-        .select("*")
-        .order("name", { ascending: true });
-
-      if (error) throw error;
-      return data || [];
-    },
+    ...catalogQuery(supabase, "positions"),
   });
 
   const createMutation = useMutation({
@@ -105,114 +72,53 @@ export default function Employees() {
           full_name: data.full_name.trim(),
           email: cleanEmail,
           sector_id: data.sector_id || null,
-          role: data.role || "user",
+          role: canChangeEmployeeRole(user) && data.role === "admin" ? "admin" : "user",
         })
         .select()
         .single();
 
       if (error) throw error;
 
-      if (data.position_ids?.length > 0) {
-        const rows = data.position_ids.map((positionId) => ({
-          employee_id: employee.id,
-          position_id: positionId,
-        }));
-
-        const { error: positionsError } = await supabase
-          .from("employee_positions")
-          .insert(rows);
-
-        if (positionsError) throw positionsError;
-      }
-
-      const { data: inviteData, error: inviteError } =
-        await supabase.functions.invoke("invite-employee", {
-          body: {
-            email: cleanEmail,
-            employee_id: employee.id,
-            full_name: data.full_name.trim(),
-            redirect_to: `${window.location.origin}/reset-password`,
-          },
-        });
-
-      console.log("Resposta invite-employee:", {
-        inviteData,
-        inviteError,
-      });
-
-      if (inviteError) {
-        console.error("Erro ao enviar convite:", inviteError);
-
-        toast.warning(
-          "O funcionário foi criado, mas não foi possível confirmar o envio do email. Verifique se o colaborador recebeu o convite antes de tentar criar novamente."
-        );
-
-        return employee;
-      }
-
-      if (inviteData?.error) {
-        console.error("Erro da função invite-employee:", inviteData.error);
-
-        const errorMessage = String(inviteData.error).toLowerCase();
-
-        if (
-            errorMessage.includes("already been registered") ||
-            errorMessage.includes("already registered") ||
-            errorMessage.includes("already exists")
-          ) {
-            throw new Error(
-              "Este email já tem uma conta criada. Apague o utilizador em Authentication > Users ou use outro email."
-            );
-          }
-
-          if (errorMessage.includes("rate limit")) {
-            throw new Error(
-              "Limite de envio de emails atingido. Aguarde alguns minutos e tente novamente."
-            );
-          }
-
-          // Em vez de dar erro, apenas avisa
-          console.warn("Não foi possível confirmar o envio do convite.");
-
-          toast.warning(
-            "O funcionário foi criado, mas não foi possível confirmar o envio do email. Verifique se o colaborador recebeu o convite antes de tentar criar novamente."
-          );
-
-          return employee;
-        }
-
-      return employee;
+      const outcome = await finishEmployeeCreation(supabase, employee, data.position_ids, cleanEmail);
+      return { employee, outcome };
     },
-    onSuccess: () => {
+    onSuccess: ({ outcome }) => {
       queryClient.invalidateQueries({ queryKey: ["employees"] });
       setDialogOpen(false);
       setForm({});
-      toast.success("Funcionário criado e convite enviado por email.");
+      if (outcome === "invite_accepted") toast.success("Funcionário criado e convite aceite para envio por email.");
+      else if (outcome === "positions_unconfirmed") toast.warning("Funcionário criado, mas os cargos não foram confirmados. Reveja o registo existente; o convite não foi solicitado.");
+      else toast.warning("Funcionário criado, mas não foi possível confirmar o envio do convite. Reveja a conta existente antes de tentar novamente.");
     },
-    onError: (err) => {
-      console.error(err);
-      toast.error(err.message || "Erro ao criar funcionário.");
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: ["employees"] });
+      toast.error("Não foi possível confirmar a criação. Atualize a lista antes de repetir o pedido.");
     },
   });
 
   const updateMutation = useMutation({
     mutationFn: async ({ id, data }) => {
+      const { data: target, error: targetError } = await supabase.from("employees").select("id,role,auth_user_id").eq("id", id).maybeSingle();
+      if (targetError || !canEditEmployeeRecord(user, target)) throw new Error("Não foi possível confirmar a autorização para editar este funcionário.");
       const employeeNumber = data.employee_number
         ? Number(data.employee_number)
         : null;
 
-      const { error } = await supabase
+      const { data: updated, error } = await supabase
         .from("employees")
         .update({
           employee_number: employeeNumber,
           full_name: data.full_name.trim(),
           email: data.email.trim().toLowerCase(),
           sector_id: data.sector_id || null,
-          role: data.role || "user",
+          ...(canChangeEmployeeRole(user, target) ? { role: data.role === "admin" ? "admin" : "user" } : {}),
         })
-        .eq("id", id);
+        .eq("id", id)
+        .select("id")
+        .maybeSingle();
 
       if (error) throw error;
+      if (!updated || String(updated.id) !== String(id)) throw new Error("Não foi possível confirmar a atualização.");
 
       const { error: deletePositionsError } = await supabase
         .from("employee_positions")
@@ -234,16 +140,17 @@ export default function Employees() {
         if (insertPositionsError) throw insertPositionsError;
       }
     },
-    onSuccess: () => {
+    onSuccess: (_, variables) => {
       queryClient.invalidateQueries({ queryKey: ["employees"] });
+      if (String(variables.id) === String(user?.id)) void refreshUser();
       setDialogOpen(false);
       setEditingEmployee(null);
       setForm({});
       toast.success("Funcionário atualizado.");
     },
-    onError: (err) => {
-      console.error(err);
-      toast.error(err.message || "Erro ao atualizar funcionário.");
+    onError: () => {
+      queryClient.invalidateQueries({ queryKey: ["employees"] });
+      toast.error("Não foi possível confirmar todas as alterações. Reveja o registo e os cargos antes de repetir.");
     },
   });
 
@@ -256,26 +163,28 @@ export default function Employees() {
       });
 
       if (error) {
-        console.error("Erro ao apagar funcionário:", error);
-        throw new Error(
-          error.message || "Não foi possível apagar o funcionário."
-        );
+        // FunctionsHttpError contains the server response, including safe validation messages.
+        let message = "Não foi possível confirmar a eliminação. Atualize a lista antes de tentar novamente.";
+        try {
+          const detail = await error.context?.json();
+          if (typeof detail?.error === "string") message = detail.error;
+        } catch { /* Network errors may not include a JSON response. */ }
+        throw new Error(message);
       }
-
-      if (data?.error) {
-        console.error("Erro da função delete-employee:", data.error);
-        throw new Error(data.error);
+      if (data?.success !== true || data?.employee_deleted !== true) {
+        throw new Error(data?.error || "Não foi possível confirmar a eliminação.");
       }
-
       return data;
     },
-    onSuccess: () => {
+    onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: ["employees"] });
       setDeleteTarget(null);
-      toast.success("Funcionário apagado da aplicação e do Authentication.");
+      toast.success(data.auth_deleted
+        ? "Funcionário e conta de login apagados."
+        : "Funcionário apagado. Não tinha conta de login associada.");
     },
     onError: (err) => {
-      console.error(err);
+      queryClient.invalidateQueries({ queryKey: ["employees"] });
       toast.error(err.message || "Não foi possível apagar o funcionário.");
     },
   });
@@ -294,6 +203,7 @@ export default function Employees() {
   };
 
   const openEdit = (emp) => {
+    if (!canEditEmployeeRecord(user, emp)) return;
     setEditingEmployee(emp);
 
     setForm({
@@ -373,7 +283,7 @@ export default function Employees() {
         <div>
           <h1 className="text-2xl font-bold tracking-tight">Funcionários</h1>
           <p className="text-muted-foreground mt-1">
-            {employees.length} colaborador{employees.length !== 1 ? "es" : ""} registado{employees.length !== 1 ? "s" : ""}
+            {employeesError ? "Não foi possível consultar os funcionários." : isLoading ? "A carregar funcionários..." : `${employees.length} colaborador${employees.length !== 1 ? "es" : ""} registado${employees.length !== 1 ? "s" : ""}`}
           </p>
         </div>
 
@@ -441,7 +351,9 @@ export default function Employees() {
               </TableHeader>
 
               <TableBody>
-                {isLoading ? (
+                {employeesError ? (
+                  <TableRow><TableCell colSpan={6} className="text-center py-8"><p role="alert" className="mb-3 text-destructive">Não foi possível consultar os funcionários.</p><Button variant="outline" onClick={() => refetchEmployees()}>Tentar novamente</Button></TableCell></TableRow>
+                ) : isLoading ? (
                   <TableRow>
                     <TableCell colSpan={6} className="text-center py-8">
                       <Loader2 className="w-5 h-5 mx-auto animate-spin text-muted-foreground" />
@@ -459,7 +371,7 @@ export default function Employees() {
                       emp.employee_positions?.map((ep) => ep.position).filter(Boolean) || [];
 
                     const isCurrentUser =
-                      emp.email?.toLowerCase() === user?.email?.toLowerCase();
+                      emp.id === user?.id || (!!emp.auth_user_id && emp.auth_user_id === user?.auth_user_id);
 
                     return (
                       <TableRow key={emp.id} className={isCurrentUser ? "bg-primary/5" : ""}>
@@ -503,20 +415,23 @@ export default function Employees() {
                             </DropdownMenuTrigger>
 
                             <DropdownMenuContent align="end">
-                              <DropdownMenuItem onClick={() => openEdit(emp)}>
+                              <DropdownMenuItem disabled={!canEditEmployeeRecord(user, emp)} onClick={() => openEdit(emp)}>
                                 <Pencil className="w-4 h-4 mr-2" />
                                 Editar
                               </DropdownMenuItem>
 
-                              <DropdownMenuSeparator />
-
-                              <DropdownMenuItem
-                                className="text-destructive focus:text-destructive"
-                                onClick={() => setDeleteTarget(emp)}
-                              >
-                                <Trash2 className="w-4 h-4 mr-2" />
-                                Apagar
-                              </DropdownMenuItem>
+                              {user?.role === "admin" && !isCurrentUser && (
+                                <>
+                                  <DropdownMenuSeparator />
+                                  <DropdownMenuItem
+                                    className="text-destructive focus:text-destructive"
+                                    onClick={() => setDeleteTarget(emp)}
+                                  >
+                                    <Trash2 className="w-4 h-4 mr-2" />
+                                    Apagar
+                                  </DropdownMenuItem>
+                                </>
+                              )}
                             </DropdownMenuContent>
                           </DropdownMenu>
                         </TableCell>
@@ -579,6 +494,7 @@ export default function Employees() {
               <Label>Papel no sistema</Label>
               <Select
                 value={form.role || "user"}
+                disabled={!canChangeEmployeeRole(user, editingEmployee)}
                 onValueChange={(v) => setForm({ ...form, role: v })}
               >
                 <SelectTrigger>
@@ -649,15 +565,17 @@ export default function Employees() {
         </DialogContent>
       </Dialog>
 
-      <AlertDialog open={!!deleteTarget} onOpenChange={() => setDeleteTarget(null)}>
+      <AlertDialog open={!!deleteTarget} onOpenChange={(open) => {
+        if (!open && !deleteMutation.isPending) setDeleteTarget(null);
+      }}>
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Apagar funcionário?</AlertDialogTitle>
             <AlertDialogDescription>
               Tem a certeza que pretende apagar{" "}
               <strong>{deleteTarget?.full_name || deleteTarget?.email}</strong>?
-              Esta ação remove o funcionário da aplicação e também apaga a conta de login
-              associada no Supabase Authentication.
+              Esta ação é definitiva e remove também a conta de login, se existir.
+              Se houver histórico de questionários associado, a eliminação será impedida.
             </AlertDialogDescription>
           </AlertDialogHeader>
 
@@ -667,7 +585,10 @@ export default function Employees() {
             </AlertDialogCancel>
             <AlertDialogAction
               className="bg-destructive hover:bg-destructive/90"
-              onClick={() => deleteMutation.mutate(deleteTarget.id)}
+              onClick={(event) => {
+                event.preventDefault();
+                if (deleteTarget?.id && !deleteMutation.isPending) deleteMutation.mutate(deleteTarget.id);
+              }}
               disabled={deleteMutation.isPending}
             >
               {deleteMutation.isPending ? "A apagar..." : "Apagar"}

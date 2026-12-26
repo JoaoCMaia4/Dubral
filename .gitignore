@@ -29,3 +29,6 @@ dist-ssr
 
 .env
 .vite
+
+# Modelo público sem credenciais
+!.env.example

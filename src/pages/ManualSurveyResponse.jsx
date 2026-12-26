@@ -1,9 +1,17 @@
-import React, { useEffect, useState } from "react";
-import { useParams, useNavigate } from "react-router-dom";
+import { catalogQuery } from "@/lib/data-queries";
+import { invalidateResponseViews } from "@/lib/response-cache";
+import { findEmployeeByNumber, positionIds, saveManualResponse } from "@/lib/manual-response";
+import { fetchRecipientEmployees } from "@/lib/survey-targeting";
+import { validateResponse } from "@/lib/survey-response";
+import { AccessDenied } from "@/components/RouteAccess";
+import { scaleValues } from "@/lib/survey-builder";
+import React, { useEffect, useState, useRef } from "react";
+import { useParams, useNavigate, useOutletContext } from "react-router-dom";
 import { supabase } from "@/lib/supabaseClient";
 import {
   useQuery,
   useMutation,
+  useQueryClient,
 } from "@tanstack/react-query";
 
 import {
@@ -58,15 +66,17 @@ import { pt } from "date-fns/locale";
 export default function ManualSurveyResponse() {
   const { id, responseId } = useParams();
   const navigate = useNavigate();
+  const { employee: actor } = useOutletContext();
+  const queryClient = useQueryClient();
+  const submitting = useRef(false);
+  const initialized = useRef(null);
 
   const [employeeNumber, setEmployeeNumber] = useState("");
-  const [employeeName, setEmployeeName] = useState("");
-  const [sectorId, setSectorId] = useState("");
   const [positionId, setPositionId] = useState("");
 
   const [answers, setAnswers] = useState({});
 
-  const { data: survey, isLoading } = useQuery({
+  const { data: survey, isLoading, isError: surveyError, refetch: refetchSurvey } = useQuery({
     queryKey: ["survey", id],
     queryFn: async () => {
       const { data, error } = await supabase
@@ -81,14 +91,15 @@ export default function ManualSurveyResponse() {
     },
   });
 
-  const { data: existingResponse } = useQuery({
-    queryKey: ["manualResponse", responseId],
+  const { data: existingResponse, isPending: existingPending, isError: existingError, refetch: refetchExisting } = useQuery({
+    queryKey: ["manualResponse", id, responseId],
     enabled: !!responseId,
     queryFn: async () => {
       const { data, error } = await supabase
         .from("manual_survey_responses")
         .select("*")
         .eq("id", responseId)
+        .eq("survey_id", id)
         .single();
 
       if (error) throw error;
@@ -97,42 +108,31 @@ export default function ManualSurveyResponse() {
     },
   });
 
+  const { data: employees = [], isPending: employeesPending, isError: employeesError, refetch: refetchEmployees } = useQuery({
+    queryKey: ["employees", "survey-recipients"],
+    queryFn: () => fetchRecipientEmployees(supabase),
+  });
   useEffect(() => {
-    if (!existingResponse) return;
-
-    setEmployeeNumber(existingResponse.employee_number || "");
-    setEmployeeName(existingResponse.employee_name || "");
-    setSectorId(existingResponse.sector_id || "");
-    setPositionId(existingResponse.position_id || "");
+    if (!existingResponse || employeesPending || employeesError || initialized.current === existingResponse.id) return;
+    initialized.current = existingResponse.id;
+    const linked = employees.find(e => existingResponse.linked_employee_id != null && String(e.id) === String(existingResponse.linked_employee_id));
+    setEmployeeNumber(String(linked?.employee_number ?? existingResponse.employee_number ?? ""));
+    setPositionId(existingResponse.position_id == null ? "" : String(existingResponse.position_id));
     setAnswers(existingResponse.answers || {});
-  }, [existingResponse]);
+  }, [existingResponse, employees, employeesPending, employeesError]);
+  const selectedEmployee = findEmployeeByNumber(employees, employeeNumber);
+  const isLinkedEdit = existingResponse?.linked_employee_id != null;
+  const employeeName = isLinkedEdit ? existingResponse.employee_name ?? "" : selectedEmployee?.full_name ?? "";
+  const sectorValue = isLinkedEdit ? existingResponse.sector_id : selectedEmployee?.sector_id;
+  const sectorId = sectorValue == null ? "" : String(sectorValue);
+  const allowedPositions = isLinkedEdit ? [String(existingResponse.position_id ?? "")] : positionIds(selectedEmployee).map(String);
 
-  const { data: sectors = [] } = useQuery({
-    queryKey: ["sectors"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("sectors")
-        .select("*")
-        .order("name");
-
-      if (error) throw error;
-
-      return data;
-    },
+  const { data: sectors = [], isPending: sectorsPending, isError: sectorsError, refetch: refetchSectors } = useQuery({
+    ...catalogQuery(supabase, "sectors"),
   });
 
-  const { data: positions = [] } = useQuery({
-    queryKey: ["positions"],
-    queryFn: async () => {
-      const { data, error } = await supabase
-        .from("positions")
-        .select("*")
-        .order("name");
-
-      if (error) throw error;
-
-      return data;
-    },
+  const { data: positions = [], isPending: positionsPending, isError: positionsError, refetch: refetchPositions } = useQuery({
+    ...catalogQuery(supabase, "positions"),
   });
 
   const setAnswer = (questionId, value) => {
@@ -153,93 +153,30 @@ export default function ManualSurveyResponse() {
     );
   };
 
+  const validation = validateResponse(survey?.questions, answers);
   const submitMutation = useMutation({
-    mutationFn: async () => {
-
-      if (!employeeNumber.trim()) {
-        throw new Error("Introduza o número do funcionário.");
-      }
-
-      if (!employeeName.trim()) {
-        throw new Error("Introduza o nome do funcionário.");
-      }
-
-      const allRequiredAnswered = survey.questions
-        ?.filter((q) => q.required)
-        .every((q) => {
-          const value = answers[q.id];
-
-          return (
-            value !== undefined &&
-            value !== "" &&
-            (!Array.isArray(value) || value.length > 0)
-          );
-        });
-
-      if (!allRequiredAnswered) {
-        throw new Error("Existem perguntas obrigatórias por responder.");
-      }
-
-      let error;
-
-      if (responseId) {
-        // EDITAR
-        ({ error } = await supabase
-          .from("manual_survey_responses")
-          .update({
-            employee_number: employeeNumber,
-            employee_name: employeeName,
-            sector_id: sectorId || null,
-            position_id: positionId || null,
-            answers,
-          })
-          .eq("id", responseId));
-      } else {
-        // NOVA RESPOSTA
-        ({ error } = await supabase
-          .from("manual_survey_responses")
-          .insert({
-            survey_id: id,
-            employee_number: employeeNumber,
-            employee_name: employeeName,
-            sector_id: sectorId || null,
-            position_id: positionId || null,
-            answers,
-          }));
-      }
-
-      if (error) throw error;
-    },
-
+    mutationFn: payload => saveManualResponse(supabase, payload),
     onSuccess: () => {
+      invalidateResponseViews(queryClient, id);
       toast.success("Resposta registada com sucesso.");
       navigate(`/surveys/${id}/results`);
     },
-
-    onError: (err) => {
-      toast.error(err.message);
-    },
+    onError: err => toast.error(err.message || "Não foi possível guardar a resposta."),
+    onSettled: () => { submitting.current = false; },
   });
-
-  if (isLoading || !survey) {
-    return (
-      <div className="flex justify-center py-20">
-        <Loader2 className="w-6 h-6 animate-spin" />
-      </div>
-    );
-  }
-
-  const allRequiredAnswered = survey.questions
-    ?.filter((q) => q.required)
-    .every((q) => {
-      const value = answers[q.id];
-
-      return (
-        value !== undefined &&
-        value !== "" &&
-        (!Array.isArray(value) || value.length > 0)
-      );
-    });
+  const canSubmit = !!selectedEmployee && validation.valid && (isLinkedEdit || !positionId || allowedPositions.includes(positionId)) && (!responseId || initialized.current === existingResponse?.id);
+  const submit = () => {
+    if (submitting.current || !canSubmit) return;
+    submitting.current = true;
+    submitMutation.mutate({ surveyId:id, responseId, employeeNumber, linkedEmployeeId:selectedEmployee.id, positionId, answers, authUserId:actor?.auth_user_id });
+  };
+  if (surveyError) return <AccessDenied failed onRetry={refetchSurvey} />;
+  if (responseId && existingError) return <AccessDenied failed onRetry={refetchExisting} />;
+  if (employeesError) return <AccessDenied failed onRetry={refetchEmployees} />;
+  if (sectorsError) return <AccessDenied failed onRetry={refetchSectors} />;
+  if (positionsError) return <AccessDenied failed onRetry={refetchPositions} />;
+  if (isLoading || employeesPending || sectorsPending || positionsPending || (responseId && existingPending)) return <div className="flex justify-center py-20"><Loader2 className="w-6 h-6 animate-spin" /></div>;
+  if (!survey || (responseId && !existingResponse)) return <AccessDenied />;
 
   return (
     <div className="max-w-3xl mx-auto space-y-6">
@@ -290,6 +227,8 @@ export default function ManualSurveyResponse() {
       <Card>
         <CardContent className="p-6 space-y-5">
 
+          {isLinkedEdit && <p className="text-sm text-muted-foreground">Os dados históricos de identificação, setor e cargo são preservados nesta edição.</p>}
+          {responseId && !isLinkedEdit && <p className="text-sm text-amber-600">Resposta histórica sem associação confirmada. Verifique o número antes de guardar.</p>}
           <div className="grid md:grid-cols-2 gap-5">
 
             <div>
@@ -297,10 +236,10 @@ export default function ManualSurveyResponse() {
 
               <Input
                 value={employeeNumber}
-                onChange={(e) =>
-                  setEmployeeNumber(e.target.value)
-                }
+                disabled={existingResponse?.linked_employee_id != null || submitMutation.isPending}
+                onChange={(e) => { setEmployeeNumber(e.target.value); setPositionId(""); }}
               />
+              {employeeNumber.trim() && !selectedEmployee && <p className="text-xs text-destructive mt-1">Número inexistente ou ambíguo.</p>}
             </div>
 
             <div>
@@ -308,9 +247,7 @@ export default function ManualSurveyResponse() {
 
               <Input
                 value={employeeName}
-                onChange={(e) =>
-                  setEmployeeName(e.target.value)
-                }
+                readOnly
               />
             </div>
 
@@ -324,7 +261,7 @@ export default function ManualSurveyResponse() {
 
               <Select
                 value={sectorId}
-                onValueChange={setSectorId}
+                disabled
               >
                 <SelectTrigger>
                   <SelectValue placeholder="Selecionar setor" />
@@ -334,7 +271,7 @@ export default function ManualSurveyResponse() {
                   {sectors.map((sector) => (
                     <SelectItem
                       key={sector.id}
-                      value={sector.id}
+                      value={String(sector.id)}
                     >
                       {sector.name}
                     </SelectItem>
@@ -350,18 +287,20 @@ export default function ManualSurveyResponse() {
               <Label>Cargo</Label>
 
               <Select
-                value={positionId}
-                onValueChange={setPositionId}
+                value={positionId || "__none"}
+                onValueChange={value => setPositionId(value === "__none" ? "" : value)}
+                disabled={isLinkedEdit || !selectedEmployee || submitMutation.isPending}
               >
                 <SelectTrigger>
                   <SelectValue placeholder="Selecionar cargo" />
                 </SelectTrigger>
 
                 <SelectContent>
-                  {positions.map((position) => (
+                  <SelectItem value="__none">Sem cargo indicado</SelectItem>
+                  {positions.filter(position => allowedPositions.includes(String(position.id))).map((position) => (
                     <SelectItem
                       key={position.id}
-                      value={position.id}
+                      value={String(position.id)}
                     >
                       {position.name}
                     </SelectItem>
@@ -530,15 +469,8 @@ export default function ManualSurveyResponse() {
             )}
             {question.type === "scale" && (
               <div className="flex items-center gap-2 flex-wrap">
-                {Array.from(
-                  {
-                    length:
-                      (question.max_value || 5) -
-                        (question.min_value || 1) +
-                      1,
-                  },
-                  (_, i) => (question.min_value || 1) + i
-                ).map((number) => (
+                {scaleValues(question).length === 0 && <p className="text-sm text-destructive">Escala inválida. Contacte o gestor do questionário.</p>}
+                {scaleValues(question).map((number) => (
                   <button
                     key={number}
                     type="button"
@@ -606,6 +538,7 @@ export default function ManualSurveyResponse() {
               />
             )}
 
+            {validation.errors[question.id] && <p className="text-xs text-destructive">{validation.errors[question.id]}</p>}
           </CardContent>
         </Card>
       ))}
@@ -618,9 +551,9 @@ export default function ManualSurveyResponse() {
         </p>
 
         <Button
-          onClick={() => submitMutation.mutate()}
+          onClick={submit}
           disabled={
-            !allRequiredAnswered ||
+            !canSubmit ||
             submitMutation.isPending
           }
           size="lg"

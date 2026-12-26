@@ -1,0 +1,47 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {isSurveyRecipient, getSurveyRecipients, isSurveyOpen, includesId, validateSurveyTarget, toggleTargetId, fetchRecipientEmployees} = require('../supabase/functions/_shared/survey-targeting.js');
+const {canAnswerSurvey, surveyRouteAccess} = require('../src/lib/route-access.js');
+const {fetchSurveyList} = require('../src/lib/survey-list.js');
+const a = {id:'e1', sector_id:'s1', employee_positions:[{position:{id:'p1'}},{position:{id:'p2'}}]};
+const b = {id:'e2', sector_id:'s2', employee_positions:[{position_id:'p2'}]};
+const c = {id:'e3', sector_id:null, employee_positions:[]};
+const all = {id:'q', status:'active',target_type:'all',is_template:false};
+const target=(type,ids)=>({...all,target_type:type,[{sector:'target_sector_ids',position:'target_position_ids',specific:'target_user_ids'}[type]]:ids});
+const recipients=(survey)=>getSurveyRecipients([a,b,c],survey).map(e=>e.id);
+test('all includes registered employees without sector or position',()=>assert.deepEqual(recipients(all),['e1','e2','e3']));
+test('sector selection',()=>assert.deepEqual(recipients(target('sector',['s1'])),['e1']));
+test('multiple sectors',()=>assert.deepEqual(recipients(target('sector',['s1','s2'])),['e1','e2']));
+test('position relation supports nested position and direct foreign key',()=>assert.deepEqual(recipients(target('position',['p2'])),['e1','e2']));
+test('multiple positions do not duplicate employees',()=>assert.deepEqual(recipients(target('position',['p1','p2','p2'])),['e1','e2']));
+test('employee specific uses employee ID, not auth ID',()=>assert.deepEqual(recipients(target('specific',['e3'])),['e3']));
+test('legacy position_ids alone grants no membership',()=>assert.equal(isSurveyRecipient({id:'e',position_ids:['p2']},target('position',['p2'])),false));
+test('explicit foreign key takes precedence over nested value',()=>assert.equal(isSurveyRecipient({id:'e',employee_positions:[{position_id:'p9',position:{id:'p2'}}]},target('position',['p2'])),false));
+test('null and invalid employee IDs fail closed',()=>{for(const employee of [null,{}, {id:''},{id:false},{id:{}}])assert.equal(isSurveyRecipient(employee,all),false)});
+test('empty or invalid target scope has no recipients',()=>{for(const survey of [null,{...all,target_type:'bad'},{...all,target_type:null},target('sector',[]),target('position','p2'),target('specific',null)])assert.deepEqual(recipients(survey),[])});
+test('malformed position relations fail closed',()=>{for(const employee_positions of [null,{},[null]])assert.equal(isSurveyRecipient({id:'e',employee_positions},target('position',['p2'])),false)});
+test('template is not a recipient survey',()=>assert.deepEqual(recipients({...all,is_template:true}),[]));
+test('numeric and string IDs are compared consistently',()=>{assert.equal(includesId([12],'12'),true);assert.equal(isSurveyRecipient({id:12},target('specific',['12'])),true);assert.equal(isSurveyRecipient({id:12,sector_id:'3'},target('sector',[3])),true);assert.equal(isSurveyRecipient({id:12,employee_positions:[{position_id:4}]},target('position',['4'])),true)});
+test('missing or malformed IDs do not match',()=>{for(const id of [null,undefined,'',{},false,NaN])assert.equal(includesId([id],id),false)});
+test('deduplicate identical employee records by ID',()=>assert.equal(getSurveyRecipients([a,a,{...a}],all).length,1));
+test('availability shares active status and inclusive date boundaries',()=>{const start='2026-12-01T10:00:00Z',end='2026-12-02T10:00:00Z';const survey={...all,start_date:start,end_date:end};assert.equal(isSurveyOpen(survey,Date.parse(start)),true);assert.equal(isSurveyOpen(survey,Date.parse(end)),true);assert.equal(isSurveyOpen(survey,Date.parse(start)-1),false);assert.equal(isSurveyOpen(survey,Date.parse(end)+1),false)});
+test('invalid date, draft or template cannot be answered',()=>{for(const s of [{...all,start_date:'bad'},{...all,status:'draft'},{...all,is_template:true}])assert.equal(isSurveyOpen(s),false)});
+test('route and dashboard share recipient eligibility for each target mode',()=>{for(const s of [all,target('sector',['s2']),target('position',['p2']),target('specific',['e1'])])for(const emp of [a,b,c])assert.equal(canAnswerSurvey(['respond_surveys'],emp,s),isSurveyRecipient(emp,s))});
+test('recipient membership does not grant respond permission',()=>assert.equal(canAnswerSurvey([],a,all),false));
+test('historical responses remain readable after transfer out of sector',()=>assert.equal(surveyRouteAccess('respondSurvey',['respond_surveys'],a,target('sector',['s2']),{id:'r',employee_id:'e1',survey_id:'q'}),'read-only'));
+test('publication rejects empty restricted audience',()=>{for(const type of ['sector','position','specific'])assert.throws(()=>validateSurveyTarget(target(type,[]),'active'),/pelo menos um/)});
+test('draft permits an unfinished audience',()=>assert.deepEqual(validateSurveyTarget(target('position',[]),'draft').target_position_ids,[]));
+test('unknown target does not silently become all',()=>assert.throws(()=>validateSurveyTarget({...all,target_type:null},'active'),/tipo/));
+test('invalid target IDs rejected',()=>assert.throws(()=>validateSurveyTarget(target('sector',['s1',null]),'active'),/inválida/));
+test('only selected audience stored, duplicate IDs removed',()=>{const s=validateSurveyTarget({...target('position',[1,'1',2]),target_sector_ids:['s1'],target_user_ids:['e1']},'active');assert.deepEqual(s,{target_type:'position',target_sector_ids:[],target_position_ids:['1',2],target_user_ids:[]})});
+test('all discards stale restricted IDs',()=>assert.deepEqual(validateSurveyTarget({...all,target_sector_ids:['s1']},'active'),{target_type:'all',target_sector_ids:[],target_position_ids:[],target_user_ids:[]}));
+test('checkbox toggle respects numeric/string equivalence',()=>{assert.deepEqual(toggleTargetId(['12'],12),[]);assert.deepEqual(toggleTargetId([],12),[12])});
+function clientWith(rows, failAt=-1){const calls=[];return {calls,from(table){assert.equal(table,'surveys');return {select(){return this},eq(k,v){assert.deepEqual([k,v],['is_template',false]);return this},order(){return this},async range(start,end){calls.push([start,end]);return start===failAt?{error:new Error('db failure')}:{data:rows.slice(start,end+1)}}}}}}
+test('survey pagination retrieves beyond previous 50 and 200 limits',async()=>{const rows=Array.from({length:451},(_,id)=>({id}));const client=clientWith(rows);assert.deepEqual(await fetchSurveyList(client),rows);assert.deepEqual(client.calls,[[0,199],[200,399],[400,599]])});
+test('empty result returns empty list',async()=>assert.deepEqual(await fetchSurveyList(clientWith([])),[]));
+test('exact page boundary requests next page',async()=>{const client=clientWith(Array.from({length:200},(_,id)=>({id})));assert.equal((await fetchSurveyList(client)).length,200);assert.equal(client.calls.length,2)});
+test('later page error does not return partial results as complete',async()=>assert.rejects(fetchSurveyList(clientWith(Array(201).fill({id:1}),200)),/db failure/));
+
+function recipientClient(rows, failAt=-1){const calls=[];return {calls,from(table){assert.equal(table,'employees');return {select(fields){assert.match(fields,/employee_positions\(position_id\)/);return this},order(k){assert.equal(k,'id');return this},async range(start,end){calls.push([start,end]);return start===failAt?{error:new Error('db failure')}:{data:rows.slice(start,end+1)}}}}}}
+test('recipient queries fetch all pages beyond the default 1000 row cap',async()=>{const rows=Array.from({length:1005},(_,i)=>({id:i+1}));const client=recipientClient(rows);assert.deepEqual(await fetchRecipientEmployees(client),rows);assert.equal(client.calls.length,6)});
+test('recipient query failure aborts instead of returning partial audience',async()=>assert.rejects(fetchRecipientEmployees(recipientClient(Array(201).fill(a),200)),/db failure/));

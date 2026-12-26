@@ -1,6 +1,7 @@
-import React, { useState } from "react";
+import React, { useState, useRef } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import { useAuth } from "@/lib/AuthContext";
+import { normalizeEmail } from "@/lib/auth-flow";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -15,19 +16,22 @@ export default function Login() {
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
+  const busy = useRef(false);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
+    if (busy.current) return;
+    busy.current = true;
     setError("");
     setLoading(true);
 
     try {
-      await login(email.trim().toLowerCase(), password);
-      navigate("/");
+      await login(normalizeEmail(email), password);
+      navigate("/", { replace: true });
     } catch (err) {
-      console.error("Erro no login:", err);
-      setError("Email ou palavra-passe inválidos.");
+      setError(err?.status === 429 ? "Demasiadas tentativas. Tente novamente mais tarde." : err?.status === 0 || err?.status >= 500 ? "Não foi possível ligar ao serviço. Tente novamente." : "Email ou palavra-passe inválidos.");
     } finally {
+      busy.current = false;
       setLoading(false);
     }
   };
@@ -102,6 +106,7 @@ export default function Login() {
 
                 <button
                   type="button"
+                  aria-label={showPassword ? "Ocultar palavra-passe" : "Mostrar palavra-passe"}
                   onClick={() => setShowPassword(!showPassword)}
                   className="absolute right-3 top-1/2 -translate-y-1/2 text-muted-foreground hover:text-foreground"
                 >

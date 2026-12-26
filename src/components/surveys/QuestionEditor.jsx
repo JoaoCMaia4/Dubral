@@ -8,23 +8,10 @@ import { Switch } from "@/components/ui/switch";
 import {
   Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
 } from "@/components/ui/select";
-import { GripVertical, Trash2, Plus, X } from "lucide-react";
+import { ArrowUp, ArrowDown, Trash2, Plus, X } from "lucide-react";
+import { QUESTION_TYPES, hasOptions, nextOptionLabel } from "@/lib/survey-builder";
 
-const QUESTION_TYPES = [
-  { value: "short_text", label: "Resposta curta" },
-  { value: "long_text", label: "Texto longo" },
-  { value: "multiple_choice", label: "Escolha múltipla" },
-  { value: "checkbox", label: "Caixa de seleção" },
-  { value: "dropdown", label: "Lista suspensa" },
-  { value: "scale", label: "Escala de avaliação" },
-  { value: "yes_no", label: "Sim/Não" },
-  { value: "date", label: "Data" },
-  { value: "time", label: "Hora" },
-];
-
-const hasOptions = (type) => ["multiple_choice", "checkbox", "dropdown"].includes(type);
-
-export default function QuestionEditor({ question, index, onChange, onRemove }) {
+export default function QuestionEditor({ question, index, onChange, onRemove, structureLocked = false, onMoveUp, onMoveDown }) {
   const update = (field, value) => {
     onChange({ ...question, [field]: value });
   };
@@ -36,7 +23,7 @@ export default function QuestionEditor({ question, index, onChange, onRemove }) 
   };
 
   const addOption = () => {
-    update("options", [...(question.options || []), `Opção ${(question.options?.length || 0) + 1}`]);
+    update("options", [...(question.options || []), nextOptionLabel(question.options || [])]);
   };
 
   const removeOption = (idx) => {
@@ -47,7 +34,11 @@ export default function QuestionEditor({ question, index, onChange, onRemove }) 
     <Card className="border-l-4 border-l-primary/40 hover:border-l-primary transition-colors">
       <CardContent className="p-5 space-y-4">
         <div className="flex items-start gap-3">
-          <GripVertical className="w-5 h-5 text-muted-foreground mt-2.5 cursor-grab shrink-0" />
+          <div className="flex flex-col shrink-0 items-center gap-1">
+            <span className="text-xs text-muted-foreground">{index + 1}</span>
+            <Button type="button" variant="ghost" size="icon" className="h-7 w-7" aria-label={`Subir pergunta ${index + 1}`} title="Subir pergunta" disabled={!onMoveUp} onClick={onMoveUp}><ArrowUp className="w-4 h-4" /></Button>
+            <Button type="button" variant="ghost" size="icon" className="h-7 w-7" aria-label={`Descer pergunta ${index + 1}`} title="Descer pergunta" disabled={!onMoveDown} onClick={onMoveDown}><ArrowDown className="w-4 h-4" /></Button>
+          </div>
           <div className="flex-1 space-y-3">
             <div className="flex flex-col md:flex-row gap-3">
               <Input
@@ -56,7 +47,7 @@ export default function QuestionEditor({ question, index, onChange, onRemove }) 
                 placeholder={`Pergunta ${index + 1} — ex: Segunda-feira`}
                 className="flex-1 text-base font-medium h-11"
               />
-              <Select value={question.type || "short_text"} onValueChange={v => update("type", v)}>
+              <Select disabled={structureLocked} value={question.type || "short_text"} onValueChange={v => update("type", v)}>
                 <SelectTrigger className="w-full md:w-48 h-11">
                   <SelectValue />
                 </SelectTrigger>
@@ -83,15 +74,16 @@ export default function QuestionEditor({ question, index, onChange, onRemove }) 
                     <div className="w-4 h-4 rounded-full border-2 border-muted-foreground/30 shrink-0" />
                     <Input
                       value={opt}
+                      disabled={structureLocked}
                       onChange={e => updateOption(idx, e.target.value)}
                       className="h-9 flex-1"
                     />
-                    <Button variant="ghost" size="icon" className="h-9 w-9" onClick={() => removeOption(idx)}>
+                    <Button variant="ghost" size="icon" className="h-9 w-9" onClick={() => removeOption(idx)} disabled={structureLocked} aria-label={`Remover opção ${idx + 1}`}>
                       <X className="w-3.5 h-3.5" />
                     </Button>
                   </div>
                 ))}
-                <Button variant="ghost" size="sm" onClick={addOption} className="text-primary">
+                <Button variant="ghost" size="sm" onClick={addOption} disabled={structureLocked} className="text-primary">
                   <Plus className="w-4 h-4 mr-1" />
                   Adicionar opção
                 </Button>
@@ -106,7 +98,9 @@ export default function QuestionEditor({ question, index, onChange, onRemove }) 
                   <Input
                     type="number"
                     value={question.min_value ?? 1}
-                    onChange={e => update("min_value", parseInt(e.target.value))}
+                    step={1}
+                    disabled={structureLocked}
+                    onChange={e => update("min_value", e.target.value)}
                     className="w-16 h-9"
                   />
                 </div>
@@ -115,7 +109,9 @@ export default function QuestionEditor({ question, index, onChange, onRemove }) 
                   <Input
                     type="number"
                     value={question.max_value ?? 5}
-                    onChange={e => update("max_value", parseInt(e.target.value))}
+                    step={1}
+                    disabled={structureLocked}
+                    onChange={e => update("max_value", e.target.value)}
                     className="w-16 h-9"
                   />
                 </div>
@@ -127,11 +123,12 @@ export default function QuestionEditor({ question, index, onChange, onRemove }) 
             <div className="flex items-center gap-2">
               <Label className="text-xs text-muted-foreground">Obrigatória</Label>
               <Switch
+                disabled={structureLocked}
                 checked={question.required || false}
                 onCheckedChange={v => update("required", v)}
               />
             </div>
-            <Button variant="ghost" size="icon" onClick={onRemove} className="text-destructive">
+            <Button variant="ghost" size="icon" onClick={onRemove} disabled={structureLocked} aria-label={`Remover pergunta ${index + 1}`} className="text-destructive">
               <Trash2 className="w-4 h-4" />
             </Button>
           </div>

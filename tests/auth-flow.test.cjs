@@ -1,0 +1,51 @@
+const {test} = require('node:test');
+const assert = require('node:assert/strict');
+const {MIN_PASSWORD_LENGTH,normalizeEmail,validEmail,passwordError,readRecoveryCallback,createAuthStore,createRequestGate,fetchEmployee,signOutAccount,saveAccountEmail} = require('../src/lib/auth-flow.js');
+const base='https://dubral.example/reset-password';
+const sess=(id='u1',access_token='token')=>({user:{id},access_token});
+function harness(callback={token:null,error:null}) {
+  let listener, timer, unsubscribe=0;
+  const auth={onAuthStateChange(fn){listener=fn;return {data:{subscription:{unsubscribe(){unsubscribe++}}}}}};
+  const store=createAuthStore(auth,callback,{schedule(fn){timer=fn;return 1},cancel(){timer=undefined}});
+  return {store,emit:(event,session)=>listener(event,session),expire:()=>timer?.(),unsubscribed:()=>unsubscribe};
+}
+const snap=h=>h.store.getSnapshot();
+test('email normalization',()=>assert.equal(normalizeEmail('  NOME@EMPRESA.PT '),'nome@empresa.pt'));
+test('email validation',()=>{assert.equal(validEmail('a@b.pt'),true);for(const email of ['','bad','a@b','a b@c.pt'])assert.equal(validEmail(email),false)});
+test('minimum length eight',()=>{assert.equal(MIN_PASSWORD_LENGTH,8);assert.ok(passwordError('1234567','1234567'));assert.equal(passwordError('12345678','12345678'),null)});
+test('password confirmation preserves spaces',()=>{assert.ok(passwordError('abcdefgh','abcdefgi'));assert.equal(passwordError('abcdefgh ','abcdefgh '),null)});
+test('capture valid recovery metadata',()=>assert.deepEqual(readRecoveryCallback(base+'#type=recovery&access_token=token&refresh_token=refresh'),{token:'token',error:null}));
+test('ordinary login URL cannot authorize recovery',()=>assert.equal(readRecoveryCallback(base+'#type=signup&access_token=token&refresh_token=refresh').token,null));
+test('incomplete callback cannot authorize recovery',()=>assert.equal(readRecoveryCallback(base+'#type=recovery&access_token=token').token,null));
+test('wrong route cannot authorize recovery',()=>assert.equal(readRecoveryCallback('https://dubral.example/login#type=recovery&access_token=token&refresh_token=r').token,null));
+test('error has priority over fragment tokens',()=>assert.deepEqual(readRecoveryCallback(base+'?error_code=otp_expired#type=recovery&access_token=token&refresh_token=r'),{token:null,error:'otp_expired'}));
+test('ordinary stored session not recovery',()=>{const h=harness();h.emit('INITIAL_SESSION',sess());assert.equal(snap(h).recovery,'none');assert.equal(snap(h).initialized,true)});
+test('recovery event without local link not authorized',()=>{const h=harness();h.emit('PASSWORD_RECOVERY',sess());assert.equal(snap(h).recovery,'none')});
+test('valid callback with matching SDK event',()=>{const h=harness({token:'token',error:null});h.emit('INITIAL_SESSION',sess());assert.equal(snap(h).recovery,'pending');h.emit('PASSWORD_RECOVERY',sess());assert.equal(snap(h).recovery,'verified')});
+test('event before initial session retained',()=>{const h=harness({token:'token',error:null});h.emit('PASSWORD_RECOVERY',sess());h.emit('INITIAL_SESSION',sess());assert.equal(snap(h).recovery,'verified')});
+test('unrelated recovery token denied',()=>{const h=harness({token:'token',error:null});h.emit('INITIAL_SESSION',sess());h.emit('PASSWORD_RECOVERY',sess('u2','different'));assert.equal(snap(h).recovery,'pending');h.expire();assert.equal(snap(h).recovery,'none');assert.equal(snap(h).recoveryError,'invalid_link')});
+test('timeout not started before SDK initial event',()=>{const h=harness({token:'token',error:null});h.expire();assert.equal(snap(h).recovery,'pending')});
+test('token refresh for same user retains recovery',()=>{const h=harness({token:'token',error:null});h.emit('PASSWORD_RECOVERY',sess());h.emit('TOKEN_REFRESHED',sess('u1','refreshed'));assert.equal(snap(h).recovery,'verified')});
+test('new sign-in for same user clears recovery',()=>{const h=harness({token:'token',error:null});h.emit('PASSWORD_RECOVERY',sess());h.emit('SIGNED_IN',sess('u1','different'));assert.equal(snap(h).recovery,'none')});
+test('other user clears recovery',()=>{const h=harness({token:'token',error:null});h.emit('PASSWORD_RECOVERY',sess());h.emit('SIGNED_IN',sess('u2','different'));assert.equal(snap(h).recovery,'none')});
+test('logout clears recovery and account',()=>{const h=harness({token:'token',error:null});h.emit('PASSWORD_RECOVERY',sess());h.emit('SIGNED_OUT',null);assert.equal(snap(h).recovery,'none');assert.equal(snap(h).session,null)});
+test('consumed recovery cannot be replayed as UI event',()=>{const h=harness({token:'token',error:null});h.emit('PASSWORD_RECOVERY',sess());h.store.finishRecovery();h.emit('PASSWORD_RECOVERY',sess());assert.equal(snap(h).recovery,'none')});
+test('account epoch stays stable on token refresh',()=>{const h=harness();h.emit('INITIAL_SESSION',sess());const epoch=snap(h).accountEpoch;h.emit('TOKEN_REFRESHED',sess('u1','new'));assert.equal(snap(h).accountEpoch,epoch)});
+test('account epoch changes on logout and login even same account',()=>{const h=harness();h.emit('INITIAL_SESSION',sess());const epoch=snap(h).accountEpoch;h.emit('SIGNED_OUT',null);h.emit('SIGNED_IN',sess());assert.equal(snap(h).accountEpoch,epoch+2)});
+test('subscriber disposal',()=>{const h=harness();let count=0;const stop=h.store.subscribe(()=>count++);h.emit('INITIAL_SESSION',null);stop();h.emit('SIGNED_IN',sess());h.store.dispose();assert.equal(count,1);assert.equal(h.unsubscribed(),1)});
+test('superseded requests rejected',()=>{const gate=createRequestGate();const old=gate.next();const current=gate.next();assert.equal(gate.isCurrent(old),false);assert.equal(gate.isCurrent(current),true);gate.invalidate();assert.equal(gate.isCurrent(current),false)});
+function employeeClient(result){const filters=[];return {filters,from(table){assert.equal(table,'employees');return {select(){return this},eq(k,v){filters.push([k,v]);return this},async maybeSingle(){return result}}}}}
+test('employee lookup binds auth user',async()=>{const employee={id:'e1',auth_user_id:'u1'};const client=employeeClient({data:employee});assert.equal(await fetchEmployee(client,'u1'),employee);assert.deepEqual(client.filters,[['auth_user_id','u1']])});
+test('employee lookup rejects wrong account',async()=>assert.equal(await fetchEmployee(employeeClient({data:{auth_user_id:'u2'}}),'u1'),null));
+test('employee lookup distinguishes error from absence',async()=>{assert.equal(await fetchEmployee(employeeClient({data:null}),'u1'),null);await assert.rejects(fetchEmployee(employeeClient({error:new Error('db')}),'u1'),/db/)});
+test('logout failure is reported',async()=>{await signOutAccount({signOut:async()=>({error:null})});await assert.rejects(signOutAccount({signOut:async()=>({error:new Error('offline')})}),/offline/)});
+const employee={id:'e1',auth_user_id:'u1',email:'old@company.pt'};
+function emailClient({confirmed=false, current='old@company.pt', userId='u1', fail=false, updateError=null}={}){let email=current;const writes=[],authUpdates=[];return {writes,authUpdates,auth:{async getUser(){return {data:{user:{id:userId,email}}}},async updateUser(data){authUpdates.push(data);if(confirmed)email=data.email;return {error:updateError}}},from(table){assert.equal(table,'employees');return {update(data){writes.push(data);return this},eq(){return this},select(){return this},async maybeSingle(){return fail?{data:null,error:new Error('db')}:{data:{id:'e1'}}}}}}}
+test('pending email change does not update employee',async()=>{const client=emailClient();assert.equal(await saveAccountEmail(client,employee,' NEW@company.pt '),'pending');assert.deepEqual(client.authUpdates,[{email:'new@company.pt'}]);assert.deepEqual(client.writes,[])});
+test('confirmed immediate change updates employee',async()=>{const client=emailClient({confirmed:true});assert.equal(await saveAccountEmail(client,employee,'new@company.pt'),'saved');assert.deepEqual(client.writes,[{email:'new@company.pt'}])});
+test('confirmed email can sync without requesting a new link',async()=>{const client=emailClient({current:'new@company.pt'});assert.equal(await saveAccountEmail(client,employee,'new@company.pt'),'saved');assert.deepEqual(client.authUpdates,[]);assert.deepEqual(client.writes,[{email:'new@company.pt'}])});
+test('unmodified address makes no writes',async()=>{const client=emailClient();assert.equal(await saveAccountEmail(client,employee,'old@company.pt'),'saved');assert.deepEqual(client.writes,[]);assert.deepEqual(client.authUpdates,[])});
+test('wrong account cannot modify employee',async()=>{const client=emailClient({userId:'u2'});await assert.rejects(saveAccountEmail(client,employee,'new@company.pt'),/account_mismatch/);assert.deepEqual(client.writes,[]);assert.deepEqual(client.authUpdates,[])});
+test('failed sync not reported as success',async()=>{const client=emailClient({confirmed:true,fail:true});assert.equal(await saveAccountEmail(client,employee,'new@company.pt'),'sync_failed')});
+test('auth change error never writes employee',async()=>{const client=emailClient({updateError:new Error('auth')});await assert.rejects(saveAccountEmail(client,employee,'new@company.pt'),/auth/);assert.deepEqual(client.writes,[])});
+test('invalid address never writes',async()=>{const client=emailClient();await assert.rejects(saveAccountEmail(client,employee,'invalid'),/invalid_email/);assert.deepEqual(client.writes,[]);assert.deepEqual(client.authUpdates,[])});

@@ -1,7 +1,7 @@
-import { useEffect } from 'react';
 import { Outlet } from 'react-router-dom';
 import { useAuth } from '@/lib/AuthContext';
 import UserNotRegisteredError from '@/components/UserNotRegisteredError';
+import { isRegisteredSession } from '@/lib/route-access';
 
 const DefaultFallback = () => (
   <div className="fixed inset-0 flex items-center justify-center">
@@ -14,10 +14,17 @@ export default function ProtectedRoute({ fallback = <DefaultFallback />, unauthe
     isAuthenticated,
     isLoadingAuth,
     authError,
+    recovery,
+    authUser,
+    employee,
   } = useAuth();
 
-  if (isLoadingAuth) {
+  if (isLoadingAuth || recovery !== "none") {
     return fallback;
+  }
+
+  if (authError?.type === "employee_load_failed") {
+    return <UserNotRegisteredError loadFailed />;
   }
 
   if (authError?.type === "user_not_registered") {
@@ -26,6 +33,10 @@ export default function ProtectedRoute({ fallback = <DefaultFallback />, unauthe
 
   if (!isAuthenticated) {
     return unauthenticatedElement;
+  }
+
+  if (!isRegisteredSession(authUser, employee)) {
+    return <UserNotRegisteredError />;
   }
 
   return <Outlet />;
